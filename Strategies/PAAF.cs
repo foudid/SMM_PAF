@@ -12,6 +12,7 @@
 //
 //  Needs       : Indicators/PAAFMacd100.cs (shares the MACD 0-100 maths).
 //  History     : 07-Dec-2026  1.0  Initial version.
+//                07-Dec-2026  1.1  Chart test: BUY+SELL row (Buy Long + Sell Short together).
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -72,7 +73,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 	public class PAAF : Strategy
 	{
-		public const string Version = "1.0";
+		public const string Version = "1.1";
 
 		#region Signal constants
 
@@ -84,6 +85,12 @@ namespace NinjaTrader.NinjaScript.Strategies
 		private static readonly string[] SigName	= { "Buy Long", "Sell Short", "Cont. Long", "Cont. Short" };
 
 		private static bool IsLongSig(int t) { return t == SIG_BUY || t == SIG_CLONG; }
+
+		// Chart test rows: pattern bit masks (1 = BUY, 2 = SELL, 4 = C-LONG, 8 = C-SHORT).
+		// BUY+SELL and ALL trade their patterns together, one trade at a time.
+		private static readonly int[] TestMasks		= { 1, 2, 3, 4, 8, 15 };
+		private static readonly string[] TestNames	= { "BUY", "SELL", "BUY+SELL", "C-LONG", "C-SHORT", "ALL" };
+		private static readonly int[] TestSig		= { SIG_BUY, SIG_SELL, -1, SIG_CLONG, SIG_CSHORT, -1 };
 
 		#endregion
 
@@ -802,10 +809,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 			double tgtT = simTargetTicks > 0 ? simTargetTicks : TestTargetTicks;
 			double qty = simQty > 0 ? simQty : TestQuantity;
 
-			TestRow[] rows = new TestRow[5];
-			for (int t = 0; t < 4; t++)
-				rows[t] = Simulate(snap, start, 1 << t, useEma, useMacd, useTime, conf, trail, stopT, tgtT, qty);
-			rows[4] = Simulate(snap, start, 15, useEma, useMacd, useTime, conf, trail, stopT, tgtT, qty);
+			TestRow[] rows = new TestRow[TestMasks.Length];
+			for (int k = 0; k < TestMasks.Length; k++)
+				rows[k] = Simulate(snap, start, TestMasks[k], useEma, useMacd, useTime, conf, trail, stopT, tgtT, qty);
 
 			testRows	= rows;
 			testCandles	= Math.Max(0, n - start);
@@ -1607,26 +1613,32 @@ namespace NinjaTrader.NinjaScript.Strategies
 			string[] head = { "Pattern", "Trades", "Win %", "Net" };
 			AddRow(0, head, Color.FromRgb(150, 150, 150), true, null);
 
-			for (int t = 0; t <= 4; t++)
+			for (int k = 0; k < rows.Length; k++)
 			{
-				TestRow r = rows[t];
-				string name = t < 4 ? SigLabel[t] : "ALL";
+				TestRow r = rows[k];
+				bool combined = TestSig[k] < 0;
 				string win = r.Trades > 0 ? (100.0 * r.Wins / r.Trades).ToString("0", CultureInfo.InvariantCulture) + "%" : "-";
-				string[] cells = { name, r.Trades.ToString(), win, r.Trades > 0 ? Money(r.Net) : "-" };
-				AddRow(t + 1, cells, Color.FromRgb(220, 220, 220), t == 4, t < 4 ? (Color?)SigColor(t) : null);
+				string[] cells = { TestNames[k], r.Trades.ToString(), win, r.Trades > 0 ? Money(r.Net) : "-" };
+				AddRow(k + 1, cells, Color.FromRgb(220, 220, 220), combined, combined ? (Color?)null : SigColor(TestSig[k]));
 				TextBlock net = testGrid.Children[testGrid.Children.Count - 1] as TextBlock;
 				if (net != null && r.Trades > 0)
 					net.Foreground = r.Net >= 0 ? Brushes.LimeGreen : Frozen(Color.FromRgb(240, 70, 70));
 			}
 
-			TestRow all = rows[4];
-			string pf = all.GrossLoss > 0 ? (all.GrossWin / all.GrossLoss).ToString("0.00", CultureInfo.InvariantCulture) : (all.GrossWin > 0 ? "inf" : "-");
 			testGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-			TextBlock pfLine = new TextBlock { Text = "ALL = all 4 patterns together, one trade at a time.   Profit factor: " + pf,
+			TextBlock pfLine = new TextBlock { Text = "BUY+SELL = Buy Long and Sell Short only, ALL = all 4 patterns; one trade at a time.\nProfit factor  BUY+SELL: "
+					+ ProfitFactor(rows[2]) + "   ALL: " + ProfitFactor(rows[5]),
 				FontSize = 10.5 * ui, Foreground = Frozen(Color.FromRgb(170, 170, 170)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3 * ui, 0, 0) };
-			Grid.SetRow(pfLine, 6);
+			Grid.SetRow(pfLine, rows.Length + 1);
 			Grid.SetColumnSpan(pfLine, 4);
 			testGrid.Children.Add(pfLine);
+		}
+
+		private static string ProfitFactor(TestRow r)
+		{
+			if (r.GrossLoss > 0)
+				return (r.GrossWin / r.GrossLoss).ToString("0.00", CultureInfo.InvariantCulture);
+			return r.GrossWin > 0 ? "inf" : "-";
 		}
 
 		private void AddRow(int row, string[] cells, Color fg, bool bold, Color? marker)

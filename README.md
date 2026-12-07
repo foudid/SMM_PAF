@@ -45,7 +45,7 @@ Every pattern is drawn on the chart. Patterns blocked by a filter are drawn **fa
 - **Trail stop** – Off / 1 / 2 / 3 / 4 candles / Bollinger. After each candle close the stop moves to the lowest low (long) or highest high (short) of the last N candles, or to the Bollinger middle band (SMA 15), plus the buffer. It only moves in your favour and waits if the new stop would be through the market. It also trails a manual position on the same account and instrument.
   **Use an ATM template without its own auto-trail / auto-breakeven when PAAF trails**, or they will fight.
 - **Max profit / loss** – account session PnL; when hit: flatten this instrument, disarm everything, no new trades until the next session.
-- **Chart test** – for each pattern (and ALL together, one trade at a time): trades, win %, net $, profit factor. Uses the stop / target / quantity of the ATM picked in the panel (fallback values in *08. Chart test* if it cannot be read), your current filters, confirmation candles and trail. Re-runs on every candle and every button change.
+- **Chart test** – rows BUY, SELL, **BUY+SELL** (Buy Long and Sell Short together, without the continuation patterns), C-LONG, C-SHORT and ALL (all 4 together); combined rows take one trade at a time. Trades, win %, net $, and profit factor for BUY+SELL and ALL. Uses the stop / target / quantity of the ATM picked in the panel (fallback values in *08. Chart test* if it cannot be read), your current filters, confirmation candles and trail. Re-runs on every candle and every button change.
   It is an approximation: entries at candle close; if stop and target are both inside one candle the stop counts; the ATM's own auto-breakeven / auto-trail are not simulated.
 - **Status** – last action, skipped signals and why.
 

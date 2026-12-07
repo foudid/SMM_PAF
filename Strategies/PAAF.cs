@@ -15,6 +15,7 @@
 //                07-Dec-2026  1.1  Chart test: BUY+SELL row (Buy Long + Sell Short together).
 //                07-Dec-2026  1.2  Time window start / end adjustable from the panel.
 //                07-Dec-2026  1.3  Optimizer: stop x target grid with train / test split, best 5, CSV export.
+//                07-Dec-2026  1.4  Daily profit / loss adjustable in the panel and applied in the chart test + optimizer.
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -75,7 +76,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 	public class PAAF : Strategy
 	{
-		public const string Version = "1.3";
+		public const string Version = "1.4";
 
 		#region Signal constants
 
@@ -110,6 +111,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			public double Ema, Macd, BbMid;		// filter values on this bar
 			public bool[] Pat = new bool[4];
 			public int Entered = -1;			// pattern the strategy entered on this bar (live)
+			public bool SessionStart;			// first candle of a trading session (daily limits reset here)
 		}
 
 		private class Pending
@@ -124,6 +126,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			public int Trades, Wins;
 			public double Net, GrossWin, GrossLoss;
 			public double MaxDD;				// worst peak-to-trough of closed-trade equity ($, positive)
+			public int Days, ProfitDays, LossDays;	// sessions simulated, sessions stopped by the daily profit target / loss limit
 
 			public double PF { get { return GrossLoss > 0 ? GrossWin / GrossLoss : (GrossWin > 0 ? 999 : 0); } }
 		}
@@ -354,6 +357,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 			BarRec r = new BarRec();
 			r.Bar	= CurrentBar;
+			r.SessionStart = CurrentBar == 0 || Bars.IsFirstBarOfSession;
 			r.Time	= Time[0];
 			r.O = Open[0]; r.H = High[0]; r.L = Low[0]; r.C = Close[0];
 
@@ -842,7 +846,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 			TestRow[] rows = new TestRow[TestMasks.Length];
 			for (int k = 0; k < TestMasks.Length; k++)
-				rows[k] = Simulate(snap, start, TestMasks[k], useEma, useMacd, useTime, conf, trail, stopT, tgtT, qty);
+				rows[k] = Simulate(snap, start, TestMasks[k], useEma, useMacd, useTime, conf, trail, stopT, tgtT, qty, MaxProfit, MaxLoss);
 
 			testRows	= rows;
 			testCandles	= Math.Max(0, n - start);
@@ -850,16 +854,19 @@ namespace NinjaTrader.NinjaScript.Strategies
 		}
 
 		private TestRow Simulate(List<BarRec> list, int start, int mask, bool useEma, bool useMacd, bool useTime,
-			int conf, int trail, double stopTicks, double targetTicks, double qty)
+			int conf, int trail, double stopTicks, double targetTicks, double qty, double dayProfit, double dayLoss)
 		{
-			return Simulate(list, start, list.Count, mask, useEma, useMacd, useTime, conf, trail, stopTicks, targetTicks, qty);
+			return Simulate(list, start, list.Count, mask, useEma, useMacd, useTime, conf, trail, stopTicks, targetTicks, qty, dayProfit, dayLoss);
 		}
 
-		/// <summary>Simulates bars [start, end). A trade still open at 'end' is not counted.</summary>
+		/// <summary>Simulates bars [start, end). A trade still open at 'end' is not counted.
+		/// dayProfit / dayLoss (0 = off): once the session's closed trades reach +dayProfit or -dayLoss, no new trade until the next session.</summary>
 		private TestRow Simulate(List<BarRec> list, int start, int end, int mask, bool useEma, bool useMacd, bool useTime,
-			int conf, int trail, double stopTicks, double targetTicks, double qty)
+			int conf, int trail, double stopTicks, double targetTicks, double qty, double dayProfit, double dayLoss)
 		{
 			double equity = 0, peak = 0;
+			double dayPnl = 0;
+			bool dayStopped = false;
 			TestRow row		= new TestRow();
 			double tick		= TickSize;
 			double pv		= Instrument.MasterInstrument.PointValue;
@@ -872,6 +879,14 @@ namespace NinjaTrader.NinjaScript.Strategies
 				BarRec r = list[i];
 				if (r == null)
 					continue;
+
+				// 0. New session: daily P&L and the daily stop start again.
+				if (r.SessionStart || i == Math.Max(0, start))
+				{
+					dayPnl = 0;
+					dayStopped = false;
+					row.Days++;
+				}
 
 				// 1. Exits during the candle. If stop and target are both inside one candle the stop counts.
 				if (inPos)
@@ -899,6 +914,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 						peak = Math.Max(peak, equity);
 						row.MaxDD = Math.Max(row.MaxDD, peak - equity);
 						inPos = false;
+
+						dayPnl += pnl;
+						if (!dayStopped && dayProfit > 0 && dayPnl >= dayProfit) { dayStopped = true; row.ProfitDays++; }
+						else if (!dayStopped && dayLoss > 0 && dayPnl <= -dayLoss) { dayStopped = true; row.LossDays++; }
 					}
 					else if (trail != 0)
 					{
@@ -910,6 +929,12 @@ namespace NinjaTrader.NinjaScript.Strategies
 							if (!isLong && ns < stop && ns > r.C) stop = ns;
 						}
 					}
+				}
+
+				if (dayStopped)
+				{
+					pend.Clear();
+					continue;		// daily target or loss limit reached: no new trade until the next session
 				}
 
 				// 3. Signals waiting for confirmation candles.
@@ -1253,7 +1278,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 		private DispatcherTimer panelTimer, atmRestoreTimer;
 		private global::NinjaTrader.Gui.NinjaScript.AtmStrategy.AtmStrategySelector atmSelector;
 		private bool atmFilling;
-		private TextBlock txtAccount, txtPnl, txtUnreal, txtPos, txtMacd, txtWindow, txtStatus, txtLimits, txtHalt, txtTestHeader, txtStart, txtEnd;
+		private TextBlock txtAccount, txtPnl, txtUnreal, txtPos, txtMacd, txtWindow, txtStatus, txtLimits, txtHalt, txtTestHeader, txtStart, txtEnd, txtMaxProfit, txtMaxLoss;
 		private Border haltBox;
 		private readonly Border[] btnSig = new Border[4];
 		private Border btnConf, btnEma, btnMacd, btnTime, btnTrail, btnFlatten;
@@ -1369,7 +1394,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 				sec.Children.Add(btnTrail);
 
 				// ---- Limits ----
-				sec = Section(root, "MAX PROFIT / LOSS");
+				sec = Section(root, "DAILY PROFIT / LOSS  (0 = off)");
+				sec.Children.Add(MoneyStepRow("Profit", true));
+				sec.Children.Add(MoneyStepRow("Loss", false));
 				txtLimits = InfoLine("");
 				sec.Children.Add(txtLimits);
 				txtHalt = new TextBlock { FontSize = 12 * ui, FontWeight = FontWeights.Bold, Foreground = Brushes.White, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
@@ -1593,6 +1620,63 @@ namespace NinjaTrader.NinjaScript.Strategies
 			OnUiChanged(true);
 		}
 
+		/// <summary>One line of the daily limits: label, -100, -25, value, +25, +100 ($).</summary>
+		private Grid MoneyStepRow(string label, bool isProfit)
+		{
+			Grid g = new Grid { Margin = new Thickness(0, 2 * ui, 0, 0) };
+			double[] widths = { 1.2, 1, 1, 1.6, 1, 1 };
+			foreach (double w in widths)
+				g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(w, GridUnitType.Star) });
+
+			TextBlock name = InfoLine(label);
+			name.VerticalAlignment = VerticalAlignment.Center;
+			Grid.SetColumn(name, 0);
+			g.Children.Add(name);
+
+			TextBlock value = new TextBlock { FontSize = 12 * ui, FontWeight = FontWeights.Bold, FontFamily = new FontFamily("Consolas"),
+				Foreground = isProfit ? Brushes.LimeGreen : Frozen(Color.FromRgb(240, 90, 90)),
+				HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+			Grid.SetColumn(value, 3);
+			g.Children.Add(value);
+			if (isProfit) txtMaxProfit = value; else txtMaxLoss = value;
+
+			int[] steps = { -100, -25, 25, 100 };
+			string[] texts = { "-100", "-25", "+25", "+100" };
+			int[] cols = { 1, 2, 4, 5 };
+			for (int k = 0; k < 4; k++)
+			{
+				int step = steps[k];
+				Border b = MakeBtn(texts[k], delegate { StepLimit(isProfit, step); });
+				b.Padding = new Thickness(1 * ui, 3 * ui, 1 * ui, 3 * ui);
+				TextBlock bt = b.Child as TextBlock;
+				if (bt != null) bt.FontSize = 10 * ui;
+				Grid.SetColumn(b, cols[k]);
+				g.Children.Add(b);
+			}
+			return g;
+		}
+
+		/// <summary>Changes the daily profit target / loss limit from the panel. If trading was halted and the new limits are no longer reached, trading resumes.</summary>
+		private void StepLimit(bool isProfit, int dollars)
+		{
+			if (isProfit) MaxProfit = Math.Max(0, MaxProfit + dollars);
+			else MaxLoss = Math.Max(0, MaxLoss + dollars);
+
+			if (halted)
+			{
+				double pnl = SessionPnl();
+				bool stillHit = (MaxProfit > 0 && pnl >= MaxProfit) || (MaxLoss > 0 && pnl <= -MaxLoss);
+				if (!stillHit)
+				{
+					halted = false;
+					haltReason = "";
+					SetStatus("Daily limits changed - trading resumed (re-arm the signals you want)");
+				}
+			}
+			SetStatus("Daily profit " + (MaxProfit > 0 ? Money(MaxProfit) : "off") + " / daily loss " + (MaxLoss > 0 ? Money(MaxLoss) : "off"));
+			OnUiChanged(true);
+		}
+
 		private static string NormTime(string s)
 		{
 			TimeSpan t;
@@ -1675,7 +1759,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 				SetBtn(btnTrail, "Trail: " + TrailLabel(tm), tm == 0 ? OffBg : Color.FromRgb(20, 140, 160), Colors.White);
 
 				// Limits.
-				txtLimits.Text = "Max profit: " + (MaxProfit > 0 ? Money(MaxProfit) : "Off") + "    Max loss: " + (MaxLoss > 0 ? Money(MaxLoss) : "Off");
+				txtMaxProfit.Text = MaxProfit > 0 ? Money(MaxProfit) : "Off";
+				txtMaxLoss.Text = MaxLoss > 0 ? "-" + Money(MaxLoss) : "Off";
+				txtLimits.Text = "Today on the account: " + (Account != null ? Money(SessionPnl()) : "-")
+					+ "\nWhen reached: flatten, stop trading until the next session. Also used by the chart test and the optimizer.";
 				if (halted)
 				{
 					txtHalt.Text = haltReason.ToUpper() + " HIT\nTRADING HALTED";
@@ -1716,7 +1803,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 			double qty = simQty > 0 ? simQty : TestQuantity;
 			txtTestHeader.Text = testCandles + " candles   SL " + stopT + "t   TP " + (tgtT > 0 ? tgtT + "t" : "none") + "   x" + qty
 				+ "\nfrom " + (simSource == "ATM" || simSource == "ATM file" ? "ATM template" : (simSource.StartsWith("Optimizer") ? simSource : "fallback settings"))
-				+ "   |   Conf " + confCount + "   Trail " + TrailLabel(trailMode);
+				+ "   |   Conf " + confCount + "   Trail " + TrailLabel(trailMode)
+				+ "\nDaily profit " + (MaxProfit > 0 ? Money(MaxProfit) : "off") + "   Daily loss " + (MaxLoss > 0 ? Money(MaxLoss) : "off");
 
 			testGrid.Children.Clear();
 			testGrid.RowDefinitions.Clear();
@@ -1737,7 +1825,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 			testGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 			TextBlock pfLine = new TextBlock { Text = "BUY+SELL = Buy Long and Sell Short only, ALL = all 4 patterns; one trade at a time.\nProfit factor  BUY+SELL: "
-					+ ProfitFactor(rows[2]) + "   ALL: " + ProfitFactor(rows[5]),
+					+ ProfitFactor(rows[2]) + "   ALL: " + ProfitFactor(rows[5])
+					+ ((MaxProfit > 0 || MaxLoss > 0) ? "\nDays stopped (BUY+SELL): " + rows[2].ProfitDays + " at the profit target, " + rows[2].LossDays + " at the loss limit, of " + rows[2].Days + " sessions." : ""),
 				FontSize = 10.5 * ui, Foreground = Frozen(Color.FromRgb(170, 170, 170)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3 * ui, 0, 0) };
 			Grid.SetRow(pfLine, rows.Length + 1);
 			Grid.SetColumnSpan(pfLine, 4);
@@ -2026,7 +2115,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 			DateTime from = snap[Math.Min(start, n - 1)] != null ? snap[Math.Min(start, n - 1)].Time : DateTime.MinValue;
 			DateTime cut = split < n && snap[split] != null ? snap[split].Time : DateTime.MaxValue;
 			optRunDesc = rowName + " | EMA " + (useEma ? "on" : "off") + " | MACD " + (useMacd ? "on" : "off") + " | TIME " + (useTime ? StartTime + "-" + EndTime : "off")
-				+ " | Conf " + conf + " | Trail " + TrailLabel(trail) + " | Qty " + qty;
+				+ " | Conf " + conf + " | Trail " + TrailLabel(trail) + " | Qty " + qty
+				+ " | Daily profit " + (MaxProfit > 0 ? MaxProfit.ToString("0", CultureInfo.InvariantCulture) : "off") + " | Daily loss " + (MaxLoss > 0 ? MaxLoss.ToString("0", CultureInfo.InvariantCulture) : "off");
+			double dayProfit = MaxProfit, dayLoss = MaxLoss;
 
 			optRunning = true;
 			optInfo = "Running " + stops.Count * targets.Count + " combinations on " + rowName + "...";
@@ -2042,8 +2133,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 						foreach (int tTicks in targets)
 						{
 							OptResult r = new OptResult { Stop = sTicks, Target = tTicks };
-							r.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty);
-							r.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty) : new TestRow();
+							r.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty, dayProfit, dayLoss);
+							r.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty, dayProfit, dayLoss) : new TestRow();
 							all.Add(r);
 						}
 
@@ -2276,11 +2367,11 @@ namespace NinjaTrader.NinjaScript.Strategies
 		public string EndTime { get; set; }
 
 		[Range(0, double.MaxValue)]
-		[Display(Name = "Max profit $ (0 = off)", Order = 1, GroupName = "07. Max profit / loss", Description = "Account realized + open PnL for the session. When reached: flatten this instrument and stop trading until the next session.")]
+		[Display(Name = "Max profit $ (0 = off)", Order = 1, GroupName = "07. Daily profit / loss", Description = "Daily profit target. Live: account realized + open PnL for the session; when reached, flatten this instrument and stop trading until the next session. Chart test / optimizer: stop taking trades for the day once the closed trades reach it. Adjustable from the panel.")]
 		public double MaxProfit { get; set; }
 
 		[Range(0, double.MaxValue)]
-		[Display(Name = "Max loss $ (0 = off)", Order = 2, GroupName = "07. Max profit / loss", Description = "Enter a positive number.")]
+		[Display(Name = "Max loss $ (0 = off)", Order = 2, GroupName = "07. Daily profit / loss", Description = "Daily loss limit, as a positive number. Same rules as the profit target. Adjustable from the panel.")]
 		public double MaxLoss { get; set; }
 
 		[Range(0, int.MaxValue)]

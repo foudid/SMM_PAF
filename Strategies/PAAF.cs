@@ -1,0 +1,1938 @@
+//////////////////////////////////////////////////////////////////////////////////////////////////////
+//  Strategy    : PAAF
+//  Description : Arms and trades the four SMM patterns (Buy Long, Sell Short, Continue Long,
+//                Continue Short) on Renko candle close through an ATM template, with EMA / MACD /
+//                time filters, candle or Bollinger trailing, max profit / loss, position labels
+//                and a right-side panel with a live "chart test" of every pattern.
+//
+//                The SMM trend colour, Heiken Ashi candles and real-close dot are calculated inside
+//                the strategy with the same maths as SMM - Main v1.05, so the strategy does not need
+//                the indicator on the chart (keep it there for the visuals). Set the "SMM match"
+//                settings to the same values as your SMM - Main indicator.
+//
+//  Needs       : Indicators/PAAFMacd100.cs (shares the MACD 0-100 maths).
+//  History     : 07-Dec-2026  1.0  Initial version.
+//////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#region Using declarations
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using System.Xml;
+using System.Xml.Serialization;
+using NinjaTrader.Cbi;
+using NinjaTrader.Data;
+using NinjaTrader.Gui;
+using NinjaTrader.Gui.Chart;
+using NinjaTrader.NinjaScript;
+using NinjaTrader.NinjaScript.Indicators;
+#endregion
+
+namespace NinjaTrader.NinjaScript.Strategies
+{
+	public enum PAAFCandleColoring { Trend, ProfitWave, CandleBody }
+	public enum PAAFTrailMode { Off, Candles1, Candles2, Candles3, Candles4, Bollinger }
+	public enum PAAFArm { Off, Single, Repeat }
+
+	/// <summary>Lists the saved ATM templates in the strategy's properties.</summary>
+	public class PAAFAtmTemplateConverter : StringConverter
+	{
+		public override bool GetStandardValuesSupported(ITypeDescriptorContext context) { return true; }
+		public override bool GetStandardValuesExclusive(ITypeDescriptorContext context) { return false; }
+
+		public override StandardValuesCollection GetStandardValues(ITypeDescriptorContext context)
+		{
+			return new StandardValuesCollection(ListTemplates());
+		}
+
+		public static List<string> ListTemplates()
+		{
+			List<string> list = new List<string>();
+			try
+			{
+				string dir = Path.Combine(NinjaTrader.Core.Globals.UserDataDir, "templates", "AtmStrategy");
+				if (Directory.Exists(dir))
+					foreach (string f in Directory.GetFiles(dir, "*.xml"))
+						list.Add(Path.GetFileNameWithoutExtension(f));
+				list.Sort(StringComparer.CurrentCultureIgnoreCase);
+			}
+			catch { }
+			return list;
+		}
+	}
+
+	public class PAAF : Strategy
+	{
+		public const string Version = "1.0";
+
+		#region Signal constants
+
+		private const int SIG_BUY		= 0;
+		private const int SIG_SELL		= 1;
+		private const int SIG_CLONG		= 2;
+		private const int SIG_CSHORT	= 3;
+		private static readonly string[] SigLabel	= { "BUY", "SELL", "C-LONG", "C-SHORT" };
+		private static readonly string[] SigName	= { "Buy Long", "Sell Short", "Cont. Long", "Cont. Short" };
+
+		private static bool IsLongSig(int t) { return t == SIG_BUY || t == SIG_CLONG; }
+
+		#endregion
+
+		#region Data classes
+
+		private class BarRec
+		{
+			public int Bar;
+			public DateTime Time;
+			public double O, H, L, C;			// real candle
+			public double SO, SH, SL, SC;		// source candle (Heiken Ashi when enabled)
+			public double Atr, TrendUp, TrendDown, Ema21;
+			public int TrendSwitch;
+			public int Color;					// SMM candle colour: 1 bullish, -1 bearish
+			public double Ema, Macd, BbMid;		// filter values on this bar
+			public bool[] Pat = new bool[4];
+			public int Entered = -1;			// pattern the strategy entered on this bar (live)
+		}
+
+		private class Pending
+		{
+			public int Type;
+			public int Remaining;
+			public int LastBar;
+		}
+
+		private class TestRow
+		{
+			public int Trades, Wins;
+			public double Net, GrossWin, GrossLoss;
+		}
+
+		#endregion
+
+		#region Runtime state
+
+		private readonly object recsLock = new object();
+		private readonly List<BarRec> recs = new List<BarRec>();
+		private readonly List<Pending> pending = new List<Pending>();
+		private BarRec lastRec;
+
+		private EMA emaFilter;
+		private MACD macd;
+		private SMA bbSma;
+
+		// Panel-controlled state (read by the data thread, written by the UI thread).
+		private readonly PAAFArm[] arm = new PAAFArm[4];
+		private volatile bool emaOn, macdOn, timeOn;
+		private volatile int trailMode;			// 0 off, 1-4 candles, 5 Bollinger
+		private volatile int confCount;			// 0-3 confirmation candles
+		private volatile string liveTemplate = "";
+
+		// ATM tracking.
+		private string atmId, atmOrderId;
+		private volatile bool atmCreated;
+		private int atmCreatedBar = -1;
+
+		// Limits.
+		private volatile bool halted;
+		private volatile string haltReason = "";
+		private int lastLimitCheck;
+
+		// Status line.
+		private volatile string statusText = "";
+
+		// Chart test.
+		private TestRow[] testRows;
+		private volatile int testVersion;
+		private double simStopTicks, simTargetTicks, simQty;
+		private volatile string simSource = "";
+		private int testCandles;
+
+		// Rendering.
+		private double lastPrice;
+		private int lastRefresh;
+		private SharpDX.DirectWrite.TextFormat dxFont;
+		private readonly Dictionary<Color, SharpDX.Direct2D1.SolidColorBrush> dxBrushes = new Dictionary<Color, SharpDX.Direct2D1.SolidColorBrush>();
+
+		#endregion
+
+		#region OnStateChange
+
+		protected override void OnStateChange()
+		{
+			if (State == State.SetDefaults)
+			{
+				Description						= "PAAF - arms and trades the SMM Buy / Sell / Continuation patterns with ATM, EMA + MACD filters, candle trailing and a chart test.";
+				Name							= "PAAF";
+				Calculate						= Calculate.OnBarClose;
+				EntriesPerDirection				= 1;
+				EntryHandling					= EntryHandling.AllEntries;
+				IsExitOnSessionCloseStrategy	= false;
+				ExitOnSessionCloseSeconds		= 30;
+				IsFillLimitOnTouch				= false;
+				MaximumBarsLookBack				= MaximumBarsLookBack.Infinite;
+				OrderFillResolution				= OrderFillResolution.Standard;
+				Slippage						= 0;
+				StartBehavior					= StartBehavior.ImmediatelySubmit;
+				TimeInForce						= TimeInForce.Gtc;
+				TraceOrders						= false;
+				RealtimeErrorHandling			= RealtimeErrorHandling.StopCancelClose;
+				StopTargetHandling				= StopTargetHandling.PerEntryExecution;
+				BarsRequiredToTrade				= 20;
+				IsInstantiatedOnEachOptimizationIteration = true;
+
+				// 01 Execution
+				AtmTemplate						= "";
+
+				// 02 Signals
+				DojiPercent						= 20;
+				DefaultConfirmationCandles		= 0;
+				ShowSignalLabels				= true;
+				ShowFilteredSignals				= true;
+				BuyColor						= Brushes.Lime;
+				SellColor						= Brushes.Red;
+				ContLongColor					= Brushes.DarkGreen;
+				ContShortColor					= Brushes.DarkRed;
+
+				// 03 SMM match
+				UseHeikenAshi					= true;
+				CandleColoring					= PAAFCandleColoring.Trend;
+
+				// 04 Filters
+				EmaFilterOnAtStart				= true;
+				EmaPeriod						= 100;
+				MacdFilterOnAtStart				= false;
+				MacdFast						= 10;
+				MacdSlow						= 14;
+				MacdSmooth						= 6;
+				MacdLookback					= 50;
+				MacdHighLevel					= 90;
+				MacdLowLevel					= 10;
+
+				// 05 Trail
+				TrailAtStart					= PAAFTrailMode.Off;
+				CandleTrailBufferTicks			= 0;
+				BollingerPeriod					= 15;
+				BollingerTrailBufferTicks		= 0;
+
+				// 06 Time window
+				TimeFilterOnAtStart				= false;
+				StartTime						= "00:00";
+				EndTime							= "17:00";
+
+				// 07 Max profit / loss
+				MaxProfit						= 0;
+				MaxLoss							= 0;
+
+				// 08 Chart test
+				TestBars						= 0;
+				TestStopTicks					= 60;
+				TestTargetTicks					= 400;
+				TestQuantity					= 1;
+
+				// 09 Position labels
+				ShowPositionLabels				= true;
+				PositionLabelGap				= 120;
+
+				// 10 Panel
+				PanelScale						= 1.0;
+			}
+			else if (State == State.DataLoaded)
+			{
+				emaFilter	= EMA(Close, EmaPeriod);
+				macd		= MACD(Close, MacdFast, MacdSlow, MacdSmooth);
+				bbSma		= SMA(Close, BollingerPeriod);
+
+				for (int i = 0; i < 4; i++) arm[i] = PAAFArm.Off;
+				emaOn		= EmaFilterOnAtStart;
+				macdOn		= MacdFilterOnAtStart;
+				timeOn		= TimeFilterOnAtStart;
+				trailMode	= (int)TrailAtStart;
+				confCount	= Math.Max(0, Math.Min(3, DefaultConfirmationCandles));
+				liveTemplate = AtmTemplate ?? "";
+				LoadSimParamsFromTemplateFile(liveTemplate);
+			}
+			else if (State == State.Historical)
+			{
+				if (ChartControl != null)
+					ChartControl.Dispatcher.InvokeAsync(new Action(AddPanel));
+			}
+			else if (State == State.Realtime)
+			{
+				RunTest();
+			}
+			else if (State == State.Terminated)
+			{
+				DisposeDx();
+				if (ChartControl != null)
+					ChartControl.Dispatcher.InvokeAsync(new Action(RemovePanel));
+			}
+		}
+
+		#endregion
+
+		#region OnBarUpdate
+
+		protected override void OnBarUpdate()
+		{
+			if (BarsInProgress != 0)
+				return;
+
+			BarRec rec = ComputeBar();
+			lock (recsLock)
+			{
+				while (recs.Count < CurrentBar) recs.Add(null);
+				if (recs.Count == CurrentBar) recs.Add(rec);
+				else recs[CurrentBar] = rec;
+			}
+			lastRec = rec;
+
+			if (State != State.Realtime)
+				return;
+
+			if (Bars.IsFirstBarOfSession && halted)
+			{
+				halted = false;
+				haltReason = "";
+				SetStatus("New session - trading resumed");
+			}
+
+			CheckLimits();
+
+			if (CurrentBar >= BarsRequiredToTrade)
+			{
+				ApplyTrail(rec);
+				if (!halted)
+				{
+					ProcessPending(rec);
+					CheckSignals(rec);
+				}
+			}
+
+			RunTest();
+		}
+
+		/// <summary>Same maths as SMM - Main v1.05: Heiken Ashi, 1.3 x ATR(8) trend switch, EMA(21), candle colour.</summary>
+		private BarRec ComputeBar()
+		{
+			BarRec p = null;
+			lock (recsLock)
+			{
+				if (CurrentBar > 0 && CurrentBar - 1 < recs.Count)
+					p = recs[CurrentBar - 1];
+			}
+
+			BarRec r = new BarRec();
+			r.Bar	= CurrentBar;
+			r.Time	= Time[0];
+			r.O = Open[0]; r.H = High[0]; r.L = Low[0]; r.C = Close[0];
+
+			// Heiken Ashi (or the real candle).
+			if (!UseHeikenAshi || p == null)
+			{
+				r.SO = r.O; r.SH = r.H; r.SL = r.L; r.SC = r.C;
+			}
+			else
+			{
+				r.SC = (r.O + r.H + r.L + r.C) * 0.25;
+				r.SO = (p.SO + p.SC) * 0.5;
+				r.SH = Math.Max(r.H, r.SO);
+				r.SL = Math.Min(r.L, r.SO);
+			}
+
+			// ATR(8) - same running average as SimpleMoneyMetricsCommon.AverageTrueRange.
+			if (p == null)
+				r.Atr = r.SH - r.SL;
+			else
+			{
+				double tr = Math.Max(Math.Abs(r.SL - p.SC), Math.Max(r.SH - r.SL, Math.Abs(r.SH - p.SC)));
+				int m = Math.Min(CurrentBar + 1, 8);
+				r.Atr = ((m - 1) * p.Atr + tr) / m;
+			}
+
+			double up = (r.SH + r.SL) / 2.0 - 1.3 * r.Atr;
+			double dn = (r.SH + r.SL) / 2.0 + 1.3 * r.Atr;
+
+			if (p == null)
+			{
+				r.TrendUp		= up;
+				r.TrendDown		= dn;
+				r.TrendSwitch	= 1;
+				r.Ema21			= r.SC;
+			}
+			else
+			{
+				r.TrendUp		= p.SC > p.TrendUp ? Math.Max(up, p.TrendUp) : up;
+				r.TrendDown		= p.SC < p.TrendDown ? Math.Min(dn, p.TrendDown) : dn;
+				r.TrendSwitch	= r.SC > p.TrendDown ? 1 : (r.SC < p.TrendUp ? -1 : p.TrendSwitch);
+				double k		= 2.0 / (1 + 21);
+				r.Ema21			= r.SC * k + (1 - k) * p.Ema21;
+			}
+
+			// Candle colour.
+			int prevColor = p != null ? p.Color : 0;
+			r.Color = r.SC > r.SO ? 1 : (r.SC < r.SO ? -1 : prevColor);
+			if (CandleColoring == PAAFCandleColoring.Trend)
+				r.Color = r.TrendSwitch == 1 ? 1 : -1;
+			else if (CandleColoring == PAAFCandleColoring.ProfitWave)
+				r.Color = r.SC > r.Ema21 ? 1 : (r.SC < r.Ema21 ? -1 : prevColor);
+
+			// Filter values.
+			r.Ema	= emaFilter[0];
+			r.Macd	= CurrentBar >= 1 ? PAAFMacd100.Normalize(macd.Avg, MacdLookback, CurrentBar) : 50.0;
+			r.BbMid	= bbSma[0];
+
+			// Patterns. The dot is the real close.
+			double bodyTop	= Math.Max(r.SO, r.SC);
+			double bodyBot	= Math.Min(r.SO, r.SC);
+			double range	= r.SH - r.SL;
+			bool doji		= range > 0 && Math.Abs(r.SC - r.SO) <= range * (DojiPercent / 100.0);
+
+			r.Pat[SIG_BUY]		= p != null && p.Color == -1 && r.Color == 1 && r.C > bodyTop;
+			r.Pat[SIG_SELL]		= p != null && p.Color == 1 && r.Color == -1 && r.C < bodyBot;
+			r.Pat[SIG_CLONG]	= r.Color == 1 && r.C > bodyTop && doji;
+			r.Pat[SIG_CSHORT]	= r.Color == -1 && r.C < bodyBot && doji;
+
+			return r;
+		}
+
+		#endregion
+
+		#region Filters and patterns
+
+		private bool PassesFilters(BarRec r, int t, bool useEma, bool useMacd, bool useTime)
+		{
+			bool isLong = IsLongSig(t);
+			if (useEma && !(isLong ? r.C > r.Ema : r.C < r.Ema))
+				return false;
+			if (useMacd && !(isLong ? r.Macd <= MacdLowLevel : r.Macd >= MacdHighLevel))
+				return false;
+			if (useTime && !InTimeWindow(r.Time))
+				return false;
+			return true;
+		}
+
+		private bool PassesFilters(BarRec r, int t)
+		{
+			return PassesFilters(r, t, emaOn, macdOn, timeOn);
+		}
+
+		private static bool IsConfirmation(BarRec r, bool isLong)
+		{
+			if (isLong)
+				return r.Color == 1 && r.C > Math.Max(r.SO, r.SC);
+			return r.Color == -1 && r.C < Math.Min(r.SO, r.SC);
+		}
+
+		private bool InTimeWindow(DateTime t)
+		{
+			TimeSpan s, e;
+			if (!TimeSpan.TryParse(StartTime, CultureInfo.InvariantCulture, out s) || !TimeSpan.TryParse(EndTime, CultureInfo.InvariantCulture, out e))
+				return true;
+			TimeSpan now = t.TimeOfDay;
+			if (s <= e)
+				return now >= s && now <= e;
+			return now >= s || now <= e;			// window over midnight
+		}
+
+		#endregion
+
+		#region Live signals and entries
+
+		private void ProcessPending(BarRec rec)
+		{
+			foreach (Pending p in pending.ToList())
+			{
+				if (p.LastBar >= rec.Bar)
+					continue;
+				p.LastBar = rec.Bar;
+
+				if (arm[p.Type] == PAAFArm.Off)
+				{
+					pending.Remove(p);
+					continue;
+				}
+				if (!IsConfirmation(rec, IsLongSig(p.Type)))
+				{
+					pending.Remove(p);
+					SetStatus(SigName[p.Type] + " cancelled - confirmation candle failed");
+					continue;
+				}
+				p.Remaining--;
+				if (p.Remaining <= 0)
+				{
+					pending.Remove(p);
+					TryEnter(p.Type, rec);
+				}
+			}
+		}
+
+		private void CheckSignals(BarRec rec)
+		{
+			for (int t = 0; t < 4; t++)
+			{
+				if (arm[t] == PAAFArm.Off || !rec.Pat[t] || !PassesFilters(rec, t))
+					continue;
+
+				if (confCount > 0)
+				{
+					if (!pending.Any(x => x.Type == t))
+					{
+						pending.Add(new Pending { Type = t, Remaining = confCount, LastBar = rec.Bar });
+						SetStatus(SigName[t] + " - waiting for " + confCount + " confirmation candle(s)");
+					}
+				}
+				else
+					TryEnter(t, rec);
+			}
+		}
+
+		private void TryEnter(int t, BarRec rec)
+		{
+			if (halted)
+				return;
+
+			string tpl = liveTemplate;
+			if (string.IsNullOrWhiteSpace(tpl))
+			{
+				SetStatus(SigName[t] + " skipped - pick an ATM template");
+				return;
+			}
+
+			string reason;
+			if (!CanOpen(out reason))
+			{
+				SetStatus(SigName[t] + " skipped - " + reason);
+				return;
+			}
+
+			SendAtm(IsLongSig(t), tpl);
+			rec.Entered = t;
+			if (arm[t] == PAAFArm.Single)
+				arm[t] = PAAFArm.Off;
+			SetStatus(SigName[t] + " entered (" + tpl + ")");
+		}
+
+		private bool CanOpen(out string reason)
+		{
+			reason = "";
+			if (Account == null)
+			{
+				reason = "no account";
+				return false;
+			}
+
+			Position pos = GetAccountPosition();
+			if (pos != null)
+			{
+				reason = "position open (" + pos.MarketPosition + " " + pos.Quantity + ")";
+				return false;
+			}
+
+			if (atmId != null)
+			{
+				if (!atmCreated)
+				{
+					if (CurrentBar - atmCreatedBar <= 3)
+					{
+						reason = "ATM still starting";
+						return false;
+					}
+					atmId = null;
+				}
+				else
+				{
+					string[] st = GetAtmStrategyEntryOrderStatus(atmOrderId);
+					if (st != null && st.Length > 2 && st[2] != "Filled" && st[2] != "Cancelled" && st[2] != "Rejected")
+					{
+						reason = "entry order still " + st[2];
+						return false;
+					}
+					if (GetAtmStrategyMarketPosition(atmId) != MarketPosition.Flat)
+					{
+						reason = "ATM still open";
+						return false;
+					}
+					atmId = null;
+				}
+			}
+			return true;
+		}
+
+		private void SendAtm(bool isLong, string template)
+		{
+			string newAtmId		= GetAtmStrategyUniqueId();
+			string newOrderId	= GetAtmStrategyUniqueId();
+			atmId			= newAtmId;
+			atmOrderId		= newOrderId;
+			atmCreated		= false;
+			atmCreatedBar	= CurrentBar;
+
+			AtmStrategyCreate(isLong ? OrderAction.Buy : OrderAction.SellShort, OrderType.Market, 0, 0, TimeInForce.Day,
+				newOrderId, template, newAtmId, (errorCode, callbackId) =>
+				{
+					if (callbackId != newAtmId)
+						return;
+					if (errorCode == ErrorCode.NoError)
+						atmCreated = true;
+					else
+					{
+						if (atmId == newAtmId)
+							atmId = null;
+						SetStatus("ATM create failed: " + errorCode);
+					}
+				});
+		}
+
+		private Position GetAccountPosition()
+		{
+			if (Account == null)
+				return null;
+			lock (Account.Positions)
+				return Account.Positions.FirstOrDefault(p => p.Instrument == Instrument && p.MarketPosition != MarketPosition.Flat);
+		}
+
+		private List<Order> WorkingExitOrders(bool positionIsLong, bool stops)
+		{
+			List<Order> list = new List<Order>();
+			if (Account == null)
+				return list;
+			lock (Account.Orders)
+			{
+				foreach (Order o in Account.Orders)
+				{
+					if (o.Instrument != Instrument)
+						continue;
+					if (o.OrderState != OrderState.Working && o.OrderState != OrderState.Accepted && o.OrderState != OrderState.TriggerPending)
+						continue;
+					bool exitSide = positionIsLong
+						? (o.OrderAction == OrderAction.Sell)
+						: (o.OrderAction == OrderAction.BuyToCover || o.OrderAction == OrderAction.Buy);
+					if (!exitSide)
+						continue;
+					bool isStop = o.OrderType == OrderType.StopMarket || o.OrderType == OrderType.StopLimit;
+					bool isTarget = o.OrderType == OrderType.Limit || o.OrderType == OrderType.MIT;
+					if ((stops && isStop) || (!stops && isTarget))
+						list.Add(o);
+				}
+			}
+			return list;
+		}
+
+		#endregion
+
+		#region Trail
+
+		/// <summary>New stop for a trail mode on bar index i of the list, or NaN.</summary>
+		private double TrailStopAt(List<BarRec> list, int i, bool isLong, int mode)
+		{
+			double tick = TickSize;
+			if (mode == 5)
+			{
+				double mid = list[i].BbMid;
+				if (double.IsNaN(mid) || mid <= 0 || i < BollingerPeriod)
+					return double.NaN;
+				return Instrument.MasterInstrument.RoundToTickSize(mid + (isLong ? -BollingerTrailBufferTicks : BollingerTrailBufferTicks) * tick);
+			}
+			if (mode < 1 || mode > 4 || i - mode + 1 < 0)
+				return double.NaN;
+
+			double ext = isLong ? double.MaxValue : double.MinValue;
+			for (int j = i - mode + 1; j <= i; j++)
+			{
+				BarRec b = list[j];
+				if (b == null)
+					return double.NaN;
+				ext = isLong ? Math.Min(ext, b.L) : Math.Max(ext, b.H);
+			}
+			return Instrument.MasterInstrument.RoundToTickSize(ext + (isLong ? -CandleTrailBufferTicks : CandleTrailBufferTicks) * tick);
+		}
+
+		private void ApplyTrail(BarRec rec)
+		{
+			int mode = trailMode;
+			if (mode == 0)
+				return;
+
+			Position pos = GetAccountPosition();
+			if (pos == null)
+				return;
+			bool isLong = pos.MarketPosition == MarketPosition.Long;
+
+			double stop;
+			lock (recsLock)
+				stop = TrailStopAt(recs, rec.Bar, isLong, mode);
+			if (double.IsNaN(stop))
+				return;
+
+			double half = TickSize / 2.0;
+			List<Order> stops = WorkingExitOrders(isLong, true)
+				.Where(o => isLong ? o.StopPrice < stop - half : o.StopPrice > stop + half)
+				.ToList();
+			if (stops.Count == 0)
+				return;
+
+			double market = isLong ? GetCurrentBid() : GetCurrentAsk();
+			if (market <= 0)
+				market = rec.C;
+			if (isLong ? stop >= market : stop <= market)
+			{
+				SetStatus("Trail held: " + FormatPrice(stop) + " is through the market");
+				return;
+			}
+
+			foreach (Order o in stops)
+			{
+				if (o.OrderType == OrderType.StopLimit)
+					o.LimitPriceChanged = Instrument.MasterInstrument.RoundToTickSize(o.LimitPrice + (stop - o.StopPrice));
+				o.StopPriceChanged = stop;
+			}
+			try
+			{
+				Account.Change(stops);
+				SetStatus("Stop trailed to " + FormatPrice(stop) + " (" + TrailLabel(mode) + ")");
+			}
+			catch (Exception ex)
+			{
+				SetStatus("Trail failed: " + ex.Message);
+			}
+		}
+
+		private static string TrailLabel(int mode)
+		{
+			switch (mode)
+			{
+				case 0: return "Off";
+				case 5: return "Bollinger";
+				case 1: return "1 candle";
+				default: return mode + " candles";
+			}
+		}
+
+		#endregion
+
+		#region Max profit / loss
+
+		protected override void OnMarketData(MarketDataEventArgs e)
+		{
+			if (State != State.Realtime || e.MarketDataType != MarketDataType.Last)
+				return;
+
+			lastPrice = e.Price;
+			int now = Environment.TickCount;
+			if (now - lastLimitCheck >= 250)
+			{
+				lastLimitCheck = now;
+				CheckLimits();
+			}
+			if (ShowPositionLabels && now - lastRefresh >= 250 && GetAccountPosition() != null)
+			{
+				lastRefresh = now;
+				ForceRefresh();
+			}
+		}
+
+		private double SessionPnl()
+		{
+			if (Account == null)
+				return 0;
+			Currency cur = Account.Denomination;
+			return Account.Get(AccountItem.RealizedProfitLoss, cur) + Account.Get(AccountItem.UnrealizedProfitLoss, cur);
+		}
+
+		private void CheckLimits()
+		{
+			if (halted || Account == null || (MaxProfit <= 0 && MaxLoss <= 0))
+				return;
+			double pnl = SessionPnl();
+			if (MaxProfit > 0 && pnl >= MaxProfit)
+				Halt("Max Profit");
+			else if (MaxLoss > 0 && pnl <= -MaxLoss)
+				Halt("Max Loss");
+		}
+
+		private void Halt(string reason)
+		{
+			halted		= true;
+			haltReason	= reason;
+			pending.Clear();
+			for (int i = 0; i < 4; i++) arm[i] = PAAFArm.Off;
+			FlattenInstrument();
+			SetStatus(reason + " hit - flattened, trading halted until next session");
+		}
+
+		private void FlattenInstrument()
+		{
+			try
+			{
+				if (Account != null)
+					Account.Flatten(new[] { Instrument });
+			}
+			catch (Exception ex)
+			{
+				Print(Name + " flatten error: " + ex.Message);
+			}
+		}
+
+		#endregion
+
+		#region Chart test (simulation)
+
+		/// <summary>Replays every signal on the loaded bars with the current filters, confirmation, trail and the ATM stop / target.</summary>
+		private void RunTest()
+		{
+			List<BarRec> snap;
+			lock (recsLock)
+				snap = new List<BarRec>(recs);
+
+			int n = snap.Count;
+			int start = TestBars > 0 ? Math.Max(1, n - TestBars) : 1;
+
+			bool useEma = emaOn, useMacd = macdOn, useTime = timeOn;
+			int conf = confCount, trail = trailMode;
+			double stopT = simStopTicks > 0 ? simStopTicks : TestStopTicks;
+			double tgtT = simTargetTicks > 0 ? simTargetTicks : TestTargetTicks;
+			double qty = simQty > 0 ? simQty : TestQuantity;
+
+			TestRow[] rows = new TestRow[5];
+			for (int t = 0; t < 4; t++)
+				rows[t] = Simulate(snap, start, 1 << t, useEma, useMacd, useTime, conf, trail, stopT, tgtT, qty);
+			rows[4] = Simulate(snap, start, 15, useEma, useMacd, useTime, conf, trail, stopT, tgtT, qty);
+
+			testRows	= rows;
+			testCandles	= Math.Max(0, n - start);
+			testVersion++;
+		}
+
+		private TestRow Simulate(List<BarRec> list, int start, int mask, bool useEma, bool useMacd, bool useTime,
+			int conf, int trail, double stopTicks, double targetTicks, double qty)
+		{
+			TestRow row		= new TestRow();
+			double tick		= TickSize;
+			double pv		= Instrument.MasterInstrument.PointValue;
+			bool inPos		= false, isLong = false;
+			double entry	= 0, stop = 0, target = 0;
+			List<Pending> pend = new List<Pending>();
+
+			for (int i = start; i < list.Count; i++)
+			{
+				BarRec r = list[i];
+				if (r == null)
+					continue;
+
+				// 1. Exits during the candle. If stop and target are both inside one candle the stop counts.
+				if (inPos)
+				{
+					double exit = double.NaN;
+					if (isLong)
+					{
+						if (r.L <= stop) exit = stop;
+						else if (targetTicks > 0 && r.H >= target) exit = target;
+					}
+					else
+					{
+						if (r.H >= stop) exit = stop;
+						else if (targetTicks > 0 && r.L <= target) exit = target;
+					}
+
+					if (!double.IsNaN(exit))
+					{
+						double pnl = (exit - entry) * (isLong ? 1 : -1) * pv * qty;
+						row.Trades++;
+						row.Net += pnl;
+						if (pnl > 0) { row.Wins++; row.GrossWin += pnl; }
+						else row.GrossLoss -= pnl;
+						inPos = false;
+					}
+					else if (trail != 0)
+					{
+						// 2. Trail at the candle close.
+						double ns = TrailStopAt(list, i, isLong, trail);
+						if (!double.IsNaN(ns))
+						{
+							if (isLong && ns > stop && ns < r.C) stop = ns;
+							if (!isLong && ns < stop && ns > r.C) stop = ns;
+						}
+					}
+				}
+
+				// 3. Signals waiting for confirmation candles.
+				foreach (Pending p in pend.ToList())
+				{
+					if (!IsConfirmation(r, IsLongSig(p.Type)))
+					{
+						pend.Remove(p);
+						continue;
+					}
+					p.Remaining--;
+					if (p.Remaining <= 0)
+					{
+						pend.Remove(p);
+						if (!inPos)
+						{
+							inPos	= true;
+							isLong	= IsLongSig(p.Type);
+							entry	= r.C;
+							stop	= entry + (isLong ? -stopTicks : stopTicks) * tick;
+							target	= entry + (isLong ? targetTicks : -targetTicks) * tick;
+						}
+					}
+				}
+
+				// 4. New signals at the candle close.
+				for (int t = 0; t < 4; t++)
+				{
+					if ((mask & (1 << t)) == 0 || !r.Pat[t] || !PassesFilters(r, t, useEma, useMacd, useTime))
+						continue;
+					if (conf > 0)
+					{
+						if (!pend.Any(x => x.Type == t))
+							pend.Add(new Pending { Type = t, Remaining = conf, LastBar = i });
+					}
+					else if (!inPos)
+					{
+						inPos	= true;
+						isLong	= IsLongSig(t);
+						entry	= r.C;
+						stop	= entry + (isLong ? -stopTicks : stopTicks) * tick;
+						target	= entry + (isLong ? targetTicks : -targetTicks) * tick;
+					}
+				}
+			}
+			return row;		// a trade still open on the last candle is not counted
+		}
+
+		/// <summary>Reads stop / target / quantity from the ATM picked in the panel.</summary>
+		private void LoadSimParamsFromAtm(AtmStrategy atm)
+		{
+			try
+			{
+				if (atm == null || atm.Brackets == null || atm.Brackets.Length == 0)
+				{
+					LoadSimParamsFromTemplateFile(liveTemplate);
+					return;
+				}
+				NinjaTrader.Cbi.Bracket b = atm.Brackets[0];
+				double s = ToTicks(b.StopLoss, atm.CalculationMode);
+				double t = ToTicks(b.Target, atm.CalculationMode);
+				int q = atm.EntryQuantity > 0 ? atm.EntryQuantity : atm.Brackets.Sum(x => x.Quantity);
+				if (double.IsNaN(s) || s <= 0)
+				{
+					simStopTicks = simTargetTicks = simQty = 0;
+					simSource = "fallback (ATM mode " + atm.CalculationMode + ")";
+					return;
+				}
+				simStopTicks	= s;
+				simTargetTicks	= double.IsNaN(t) ? 0 : t;
+				simQty			= q > 0 ? q : 1;
+				simSource		= "ATM";
+			}
+			catch (Exception ex)
+			{
+				simStopTicks = simTargetTicks = simQty = 0;
+				simSource = "fallback";
+				Print(Name + " ATM read: " + ex.Message);
+			}
+		}
+
+		private double ToTicks(double value, CalculationMode mode)
+		{
+			double tick = Instrument.MasterInstrument.TickSize;
+			double pv = Instrument.MasterInstrument.PointValue;
+			switch (mode)
+			{
+				case CalculationMode.Ticks:
+				case CalculationMode.Pips:
+					return value;
+				case CalculationMode.Price:
+					return Math.Round(value / tick);
+				case CalculationMode.Currency:
+					return pv > 0 ? Math.Round(value / (pv * tick)) : double.NaN;
+				default:
+					return double.NaN;
+			}
+		}
+
+		/// <summary>Fallback before the panel's ATM list is ready: reads the saved template XML.</summary>
+		private void LoadSimParamsFromTemplateFile(string template)
+		{
+			simStopTicks = simTargetTicks = simQty = 0;
+			simSource = "fallback";
+			if (string.IsNullOrWhiteSpace(template))
+				return;
+			try
+			{
+				string file = Path.Combine(NinjaTrader.Core.Globals.UserDataDir, "templates", "AtmStrategy", template + ".xml");
+				if (!File.Exists(file))
+					return;
+				XmlDocument doc = new XmlDocument();
+				doc.Load(file);
+				string mode = FirstText(doc, "CalculationMode");
+				double s = ParseD(FirstText(doc, "StopLoss"));
+				double t = ParseD(FirstText(doc, "Target"));
+				double q = ParseD(FirstText(doc, "Quantity"));
+				CalculationMode cm = CalculationMode.Ticks;
+				if (!string.IsNullOrEmpty(mode))
+					Enum.TryParse(mode, true, out cm);
+				// Instrument may not be ready yet in State.DataLoaded for Currency / Price modes.
+				double st = cm == CalculationMode.Ticks || cm == CalculationMode.Pips ? s : double.NaN;
+				double tt = cm == CalculationMode.Ticks || cm == CalculationMode.Pips ? t : double.NaN;
+				if (double.IsNaN(st) || st <= 0)
+					return;
+				simStopTicks	= st;
+				simTargetTicks	= double.IsNaN(tt) ? 0 : tt;
+				simQty			= q > 0 ? q : 1;
+				simSource		= "ATM file";
+			}
+			catch (Exception ex)
+			{
+				Print(Name + " ATM file read: " + ex.Message);
+			}
+		}
+
+		private static string FirstText(XmlDocument doc, string tag)
+		{
+			XmlNodeList nodes = doc.GetElementsByTagName(tag);
+			return nodes.Count > 0 ? nodes[0].InnerText : null;
+		}
+
+		private static double ParseD(string s)
+		{
+			double v;
+			return !string.IsNullOrEmpty(s) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : double.NaN;
+		}
+
+		#endregion
+
+		#region Chart drawing (signal labels + position labels)
+
+		protected override void OnRender(ChartControl chartControl, ChartScale chartScale)
+		{
+			base.OnRender(chartControl, chartScale);
+			if (RenderTarget == null || ChartBars == null || IsInHitTest)
+				return;
+			try
+			{
+				if (dxFont == null)
+					dxFont = new SharpDX.DirectWrite.TextFormat(NinjaTrader.Core.Globals.DirectWriteFactory, "Segoe UI",
+						SharpDX.DirectWrite.FontWeight.Bold, SharpDX.DirectWrite.FontStyle.Normal, 11f);
+
+				if (ShowSignalLabels)
+					RenderSignals(chartControl, chartScale);
+				if (ShowPositionLabels && State == State.Realtime)
+					RenderPositionLabels(chartScale);
+			}
+			catch (Exception ex)
+			{
+				Print(Name + " render: " + ex.Message);
+			}
+		}
+
+		public override void OnRenderTargetChanged()
+		{
+			base.OnRenderTargetChanged();
+			foreach (SharpDX.Direct2D1.SolidColorBrush b in dxBrushes.Values)
+				b.Dispose();
+			dxBrushes.Clear();
+		}
+
+		private void DisposeDx()
+		{
+			foreach (SharpDX.Direct2D1.SolidColorBrush b in dxBrushes.Values)
+				b.Dispose();
+			dxBrushes.Clear();
+			if (dxFont != null)
+			{
+				dxFont.Dispose();
+				dxFont = null;
+			}
+		}
+
+		private SharpDX.Direct2D1.SolidColorBrush Dx(Color c)
+		{
+			SharpDX.Direct2D1.SolidColorBrush b;
+			if (!dxBrushes.TryGetValue(c, out b))
+			{
+				b = new SharpDX.Direct2D1.SolidColorBrush(RenderTarget, new SharpDX.Color(c.R, c.G, c.B, c.A));
+				dxBrushes[c] = b;
+			}
+			return b;
+		}
+
+		private static Color ColorOf(Brush brush, Color fallback)
+		{
+			SolidColorBrush s = brush as SolidColorBrush;
+			return s != null ? s.Color : fallback;
+		}
+
+		private static Color TextColorFor(Color fill)
+		{
+			double lum = 0.299 * fill.R + 0.587 * fill.G + 0.114 * fill.B;
+			return lum > 150 ? Colors.Black : Colors.White;
+		}
+
+		private Color SigColor(int t)
+		{
+			switch (t)
+			{
+				case SIG_BUY:	return ColorOf(BuyColor, Colors.Lime);
+				case SIG_SELL:	return ColorOf(SellColor, Colors.Red);
+				case SIG_CLONG:	return ColorOf(ContLongColor, Colors.DarkGreen);
+				default:		return ColorOf(ContShortColor, Colors.DarkRed);
+			}
+		}
+
+		/// <summary>Draws a rounded label. align: 0 = centred on x, 1 = right edge at x. top = upper edge.</summary>
+		private SharpDX.RectangleF DrawPill(string text, float x, float top, int align, Color fill, float opacity, bool outline)
+		{
+			using (SharpDX.DirectWrite.TextLayout layout = new SharpDX.DirectWrite.TextLayout(NinjaTrader.Core.Globals.DirectWriteFactory, text, dxFont, 600f, 40f))
+			{
+				float w = layout.Metrics.Width + 10f;
+				float h = layout.Metrics.Height + 4f;
+				float left = align == 0 ? x - w / 2f : x - w;
+				SharpDX.RectangleF rect = new SharpDX.RectangleF(left, top, w, h);
+				SharpDX.Direct2D1.RoundedRectangle rr = new SharpDX.Direct2D1.RoundedRectangle { Rect = rect, RadiusX = 4f, RadiusY = 4f };
+
+				SharpDX.Direct2D1.SolidColorBrush fb = Dx(fill);
+				SharpDX.Direct2D1.SolidColorBrush tb = Dx(TextColorFor(fill));
+				float fo = fb.Opacity, to = tb.Opacity;
+				fb.Opacity = opacity;
+				tb.Opacity = Math.Max(opacity, 0.55f);
+				RenderTarget.FillRoundedRectangle(rr, fb);
+				RenderTarget.DrawTextLayout(new SharpDX.Vector2(left + 5f, top + 2f), layout, tb);
+				if (outline)
+					RenderTarget.DrawRoundedRectangle(rr, Dx(Colors.White), 1.5f);
+				fb.Opacity = fo;
+				tb.Opacity = to;
+				return rect;
+			}
+		}
+
+		private void RenderSignals(ChartControl cc, ChartScale cs)
+		{
+			bool useEma = emaOn, useMacd = macdOn, useTime = timeOn;
+			int from = Math.Max(0, ChartBars.FromIndex), to = ChartBars.ToIndex;
+
+			lock (recsLock)
+			{
+				for (int i = from; i <= to && i < recs.Count; i++)
+				{
+					BarRec r = recs[i];
+					if (r == null)
+						continue;
+					float x = cc.GetXByBarIndex(ChartBars, i);
+					float belowY = cs.GetYByValue(Math.Min(r.L, r.SL)) + 8f;
+					float aboveY = cs.GetYByValue(Math.Max(r.H, r.SH)) - 8f;
+
+					for (int t = 0; t < 4; t++)
+					{
+						if (!r.Pat[t])
+							continue;
+						bool pass = PassesFilters(r, t, useEma, useMacd, useTime);
+						if (!pass && !ShowFilteredSignals)
+							continue;
+
+						float opacity = pass ? 1f : 0.3f;
+						if (IsLongSig(t))
+						{
+							SharpDX.RectangleF rc = DrawPill(SigLabel[t], x, belowY, 0, SigColor(t), opacity, r.Entered == t);
+							belowY += rc.Height + 2f;
+						}
+						else
+						{
+							float h = dxFont.FontSize + 8f;
+							SharpDX.RectangleF rc = DrawPill(SigLabel[t], x, aboveY - h, 0, SigColor(t), opacity, r.Entered == t);
+							aboveY -= rc.Height + 2f;
+						}
+					}
+				}
+			}
+		}
+
+		private void RenderPositionLabels(ChartScale cs)
+		{
+			Position pos = GetAccountPosition();
+			if (pos == null)
+				return;
+
+			bool isLong	= pos.MarketPosition == MarketPosition.Long;
+			double avg	= pos.AveragePrice;
+			double tick	= TickSize;
+			double pv	= Instrument.MasterInstrument.PointValue;
+			double px	= lastPrice > 0 ? lastPrice : Bars.GetClose(Bars.Count - 1);
+			float right	= (float)(ChartPanel.X + ChartPanel.W - PositionLabelGap);
+			float h		= dxFont.FontSize + 8f;
+
+			double openTicks = (px - avg) / tick * (isLong ? 1 : -1);
+			double openUsd = openTicks * tick * pv * pos.Quantity;
+			string posText = (isLong ? "LONG " : "SHORT ") + pos.Quantity + "   " + SignedTicks(openTicks) + "   " + Money(openUsd);
+			DrawPill(posText, right, cs.GetYByValue(avg) - h / 2f, 1, openUsd >= 0 ? Color.FromRgb(16, 150, 90) : Color.FromRgb(200, 40, 40), 1f, false);
+
+			foreach (Order o in WorkingExitOrders(isLong, true))
+			{
+				double t = (o.StopPrice - avg) / tick * (isLong ? 1 : -1);
+				string txt = "SL   " + SignedTicks(t) + "   " + Money(t * tick * pv * o.Quantity);
+				DrawPill(txt, right, cs.GetYByValue(o.StopPrice) - h / 2f, 1, Color.FromRgb(200, 40, 40), 1f, false);
+			}
+			foreach (Order o in WorkingExitOrders(isLong, false))
+			{
+				double t = (o.LimitPrice - avg) / tick * (isLong ? 1 : -1);
+				string txt = "TP   " + SignedTicks(t) + "   " + Money(t * tick * pv * o.Quantity);
+				DrawPill(txt, right, cs.GetYByValue(o.LimitPrice) - h / 2f, 1, Color.FromRgb(16, 150, 90), 1f, false);
+			}
+		}
+
+		private static string SignedTicks(double t)
+		{
+			return (t >= 0 ? "+" : "") + t.ToString("0", CultureInfo.InvariantCulture) + "t";
+		}
+
+		#endregion
+
+		#region Panel (right side of the chart)
+
+		private Grid chartGrid;
+		private Border panelRoot;
+		private int panelColumn = -1;
+		private DispatcherTimer panelTimer, atmRestoreTimer;
+		private global::NinjaTrader.Gui.NinjaScript.AtmStrategy.AtmStrategySelector atmSelector;
+		private bool atmFilling;
+		private TextBlock txtAccount, txtPnl, txtUnreal, txtPos, txtMacd, txtWindow, txtStatus, txtLimits, txtHalt, txtTestHeader;
+		private Border haltBox;
+		private readonly Border[] btnSig = new Border[4];
+		private Border btnConf, btnEma, btnMacd, btnTime, btnTrail, btnFlatten;
+		private Grid testGrid;
+		private int shownTestVersion = -1;
+		private double ui = 1.0;
+
+		private static readonly Color PanelBg	= Color.FromRgb(24, 24, 24);
+		private static readonly Color OffBg		= Color.FromRgb(70, 70, 70);
+		private static readonly Color Accent	= Color.FromRgb(30, 200, 220);
+
+		private static SolidColorBrush Frozen(Color c)
+		{
+			SolidColorBrush b = new SolidColorBrush(c);
+			b.Freeze();
+			return b;
+		}
+
+		private void AddPanel()
+		{
+			try
+			{
+				if (panelRoot != null || ChartControl == null)
+					return;
+
+				ui = Math.Max(0.6, Math.Min(2.0, PanelScale));
+				double width = 245 * ui;
+
+				StackPanel root = new StackPanel();
+
+				// ---- Header: PAAF / account / total PnL ----
+				LinearGradientBrush grad = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+				grad.GradientStops.Add(new GradientStop(Color.FromRgb(90, 235, 245), 0.0));
+				grad.GradientStops.Add(new GradientStop(Color.FromRgb(30, 200, 220), 0.45));
+				grad.GradientStops.Add(new GradientStop(Color.FromRgb(10, 150, 170), 1.0));
+				grad.Freeze();
+
+				StackPanel title = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+				title.Children.Add(new TextBlock { Text = "PAAF", FontSize = 26 * ui, FontWeight = FontWeights.Bold, Foreground = Brushes.Black });
+				title.Children.Add(new TextBlock { Text = "v" + Version, FontSize = 11 * ui, FontWeight = FontWeights.Bold, Foreground = Brushes.Black,
+					VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(5 * ui, 0, 0, 5 * ui) });
+
+				txtAccount = new TextBlock { Text = Account != null ? Account.Name : "", FontSize = 11 * ui, FontWeight = FontWeights.SemiBold,
+					Foreground = Frozen(Color.FromRgb(10, 40, 48)), HorizontalAlignment = HorizontalAlignment.Center };
+
+				StackPanel headStack = new StackPanel();
+				headStack.Children.Add(title);
+				headStack.Children.Add(txtAccount);
+				root.Children.Add(new Border { Background = grad, BorderBrush = Frozen(Color.FromRgb(150, 245, 250)), BorderThickness = new Thickness(0, 1, 0, 2),
+					Padding = new Thickness(8 * ui, 4 * ui, 8 * ui, 5 * ui), Child = headStack });
+
+				StackPanel pnlStack = new StackPanel { Margin = new Thickness(0, 6 * ui, 0, 6 * ui) };
+				pnlStack.Children.Add(new TextBlock { Text = "TOTAL PnL", FontSize = 10 * ui, FontWeight = FontWeights.Bold, Foreground = Frozen(Color.FromRgb(170, 170, 170)), HorizontalAlignment = HorizontalAlignment.Center });
+				txtPnl = new TextBlock { Text = "$0.00", FontSize = 24 * ui, FontWeight = FontWeights.Bold, FontFamily = new FontFamily("Consolas"), Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center };
+				txtUnreal = new TextBlock { Text = "Unrealized: $0.00", FontSize = 12 * ui, FontFamily = new FontFamily("Consolas"), Foreground = Frozen(Color.FromRgb(210, 210, 210)), HorizontalAlignment = HorizontalAlignment.Center };
+				txtPos = new TextBlock { Text = "FLAT", FontSize = 11 * ui, Foreground = Frozen(Color.FromRgb(170, 170, 170)), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2 * ui, 0, 0) };
+				pnlStack.Children.Add(txtPnl);
+				pnlStack.Children.Add(txtUnreal);
+				pnlStack.Children.Add(txtPos);
+				root.Children.Add(pnlStack);
+
+				// ---- Signals ----
+				StackPanel sec = Section(root, "SIGNALS  (Off / Single / Repeat)");
+				Grid sg = Columns(2);
+				for (int t = 0; t < 4; t++)
+				{
+					int type = t;
+					btnSig[t] = MakeBtn(SigName[t] + " Off", delegate { CycleArm(type); });
+					Grid.SetRow(btnSig[t], t / 2);
+					Grid.SetColumn(btnSig[t], t % 2);
+					sg.Children.Add(btnSig[t]);
+				}
+				sg.RowDefinitions.Add(new RowDefinition());
+				sg.RowDefinitions.Add(new RowDefinition());
+				sec.Children.Add(sg);
+				btnConf = MakeBtn("Confirmation Off", delegate { confCount = (confCount + 1) % 4; OnUiChanged(true); });
+				sec.Children.Add(btnConf);
+
+				// ---- Filters ----
+				sec = Section(root, "FILTERS");
+				Grid fg = Columns(3);
+				btnEma	= MakeBtn("EMA", delegate { emaOn = !emaOn; OnUiChanged(true); });
+				btnMacd	= MakeBtn("MACD", delegate { macdOn = !macdOn; OnUiChanged(true); });
+				btnTime	= MakeBtn("TIME", delegate { timeOn = !timeOn; OnUiChanged(true); });
+				Grid.SetColumn(btnEma, 0); Grid.SetColumn(btnMacd, 1); Grid.SetColumn(btnTime, 2);
+				fg.Children.Add(btnEma); fg.Children.Add(btnMacd); fg.Children.Add(btnTime);
+				sec.Children.Add(fg);
+				txtMacd = InfoLine("MACD 0-100: -");
+				txtMacd.FontWeight = FontWeights.Bold;
+				sec.Children.Add(txtMacd);
+				txtWindow = InfoLine("");
+				sec.Children.Add(txtWindow);
+
+				// ---- Order ----
+				sec = Section(root, "ORDER");
+				sec.Children.Add(InfoLine("ATM template (entry on candle close)"));
+				atmSelector = new global::NinjaTrader.Gui.NinjaScript.AtmStrategy.AtmStrategySelector();
+				atmSelector.AtmStrategySelectionMode = AtmStrategySelectionMode.KeepSelectedAtmStrategyTemplateOnOrderSubmission;
+				atmSelector.FontSize = 11 * ui;
+				atmSelector.Margin = new Thickness(0, 2 * ui, 0, 3 * ui);
+				atmSelector.Loaded += OnAtmSelectorLoaded;
+				atmSelector.SelectionChanged += OnAtmSelectionChanged;
+				sec.Children.Add(atmSelector);
+				btnFlatten = MakeBtn("FLATTEN", delegate { OnDataThread(delegate { pending.Clear(); FlattenInstrument(); SetStatus("Flatten (panel)"); }); });
+				SetBtn(btnFlatten, "FLATTEN", Color.FromRgb(200, 30, 30), Colors.White);
+				sec.Children.Add(btnFlatten);
+
+				// ---- Trail ----
+				sec = Section(root, "TRAIL STOP");
+				btnTrail = MakeBtn("Trail: Off", delegate { trailMode = (trailMode + 1) % 6; OnUiChanged(true); });
+				sec.Children.Add(btnTrail);
+
+				// ---- Limits ----
+				sec = Section(root, "MAX PROFIT / LOSS");
+				txtLimits = InfoLine("");
+				sec.Children.Add(txtLimits);
+				txtHalt = new TextBlock { FontSize = 12 * ui, FontWeight = FontWeights.Bold, Foreground = Brushes.White, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
+				haltBox = new Border { Child = txtHalt, Padding = new Thickness(4 * ui), Margin = new Thickness(0, 3 * ui, 0, 0), Visibility = Visibility.Collapsed, CornerRadius = new CornerRadius(3) };
+				sec.Children.Add(haltBox);
+
+				// ---- Chart test ----
+				sec = Section(root, "CHART TEST  (signals on this chart)");
+				txtTestHeader = InfoLine("Calculating...");
+				sec.Children.Add(txtTestHeader);
+				testGrid = new Grid { Margin = new Thickness(0, 3 * ui, 0, 0) };
+				testGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
+				testGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+				testGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+				testGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
+				sec.Children.Add(testGrid);
+				TextBlock note = InfoLine("Approximate: entries at candle close; if stop and target are both inside one candle, the stop counts. ATM auto-breakeven / auto-trail are not simulated.");
+				note.FontStyle = FontStyles.Italic;
+				note.Foreground = Frozen(Color.FromRgb(130, 130, 130));
+				sec.Children.Add(note);
+
+				// ---- Status ----
+				sec = Section(root, "STATUS");
+				txtStatus = InfoLine("");
+				txtStatus.Foreground = Frozen(Color.FromRgb(255, 200, 100));
+				sec.Children.Add(txtStatus);
+
+				ScrollViewer scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = root };
+				panelRoot = new Border { Background = Frozen(PanelBg), BorderBrush = Frozen(Color.FromRgb(60, 60, 60)), BorderThickness = new Thickness(1, 0, 0, 0), Width = width, Child = scroll };
+
+				chartGrid = FindChartGrid();
+				if (chartGrid != null)
+				{
+					panelColumn = chartGrid.ColumnDefinitions.Count;
+					chartGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(width) });
+					Grid.SetColumn(panelRoot, panelColumn);
+					Grid.SetRowSpan(panelRoot, Math.Max(1, chartGrid.RowDefinitions.Count));
+					chartGrid.Children.Add(panelRoot);
+				}
+				else
+				{
+					panelRoot.HorizontalAlignment = HorizontalAlignment.Right;
+					UserControlCollection.Add(panelRoot);
+				}
+
+				panelTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+				panelTimer.Tick += OnPanelTimer;
+				panelTimer.Start();
+				RefreshPanel();
+			}
+			catch (Exception ex)
+			{
+				Print(Name + " panel error: " + ex.Message);
+			}
+		}
+
+		private void RemovePanel()
+		{
+			try
+			{
+				if (panelTimer != null)
+				{
+					panelTimer.Stop();
+					panelTimer.Tick -= OnPanelTimer;
+					panelTimer = null;
+				}
+				if (atmRestoreTimer != null)
+				{
+					atmRestoreTimer.Stop();
+					atmRestoreTimer = null;
+				}
+				if (atmSelector != null)
+				{
+					atmSelector.Loaded -= OnAtmSelectorLoaded;
+					atmSelector.SelectionChanged -= OnAtmSelectionChanged;
+					try { atmSelector.Cleanup(); } catch { }
+					atmSelector = null;
+				}
+				if (panelRoot != null)
+				{
+					if (chartGrid != null)
+					{
+						chartGrid.Children.Remove(panelRoot);
+						if (panelColumn >= 0 && panelColumn < chartGrid.ColumnDefinitions.Count)
+							chartGrid.ColumnDefinitions.RemoveAt(panelColumn);
+					}
+					else if (UserControlCollection.Contains(panelRoot))
+						UserControlCollection.Remove(panelRoot);
+				}
+				panelRoot = null;
+				chartGrid = null;
+				panelColumn = -1;
+			}
+			catch (Exception ex)
+			{
+				Print(Name + " remove panel: " + ex.Message);
+			}
+		}
+
+		private Grid FindChartGrid()
+		{
+			try
+			{
+				DependencyObject d = ChartControl;
+				for (int i = 0; d != null && i < 20; i++)
+				{
+					d = VisualTreeHelper.GetParent(d);
+					Grid g = d as Grid;
+					if (g != null && g.ColumnDefinitions.Count >= 1 && g.ActualWidth > 400)
+						return g;
+				}
+			}
+			catch { }
+			return null;
+		}
+
+		private StackPanel Section(StackPanel root, string header)
+		{
+			StackPanel s = new StackPanel { Margin = new Thickness(6 * ui, 4 * ui, 6 * ui, 4 * ui) };
+			s.Children.Add(new TextBlock { Text = header, FontSize = 10.5 * ui, FontWeight = FontWeights.Bold, Foreground = Frozen(Accent), Margin = new Thickness(0, 2 * ui, 0, 3 * ui) });
+			root.Children.Add(new Border { BorderBrush = Frozen(Color.FromRgb(50, 50, 50)), BorderThickness = new Thickness(0, 1, 0, 0), Child = s });
+			return s;
+		}
+
+		private Grid Columns(int n)
+		{
+			Grid g = new Grid();
+			for (int i = 0; i < n; i++)
+				g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+			return g;
+		}
+
+		private TextBlock InfoLine(string text)
+		{
+			return new TextBlock { Text = text, FontSize = 11 * ui, Foreground = Frozen(Color.FromRgb(210, 210, 210)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2 * ui, 0, 0) };
+		}
+
+		private Border MakeBtn(string text, Action onClick)
+		{
+			TextBlock tb = new TextBlock { Text = text, FontSize = 11.5 * ui, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center,
+				TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
+			Border b = new Border { Child = tb, Margin = new Thickness(1.5 * ui), Padding = new Thickness(3 * ui, 6 * ui, 3 * ui, 6 * ui), CornerRadius = new CornerRadius(3),
+				BorderThickness = new Thickness(1), Cursor = Cursors.Hand };
+			b.MouseLeftButtonUp += delegate(object s, System.Windows.Input.MouseButtonEventArgs e)
+			{
+				e.Handled = true;
+				try { onClick(); RefreshPanel(); }
+				catch (Exception ex) { Print(Name + " button: " + ex.Message); }
+			};
+			SetBtn(b, text, OffBg, Colors.White);
+			return b;
+		}
+
+		private static void SetBtn(Border b, string text, Color bg, Color fg)
+		{
+			if (b == null)
+				return;
+			TextBlock tb = b.Child as TextBlock;
+			if (tb != null)
+			{
+				if (tb.Text != text) tb.Text = text;
+				tb.Foreground = Frozen(fg);
+			}
+			b.Background = Frozen(bg);
+			b.BorderBrush = Frozen(Color.FromArgb(160, 255, 255, 255));
+		}
+
+		private void CycleArm(int t)
+		{
+			PAAFArm a = arm[t];
+			arm[t] = a == PAAFArm.Off ? PAAFArm.Single : (a == PAAFArm.Single ? PAAFArm.Repeat : PAAFArm.Off);
+		}
+
+		/// <summary>A filter / confirmation / trail button changed: re-run the chart test and redraw the labels.</summary>
+		private void OnUiChanged(bool rerunTest)
+		{
+			if (rerunTest)
+				OnDataThread(RunTest);
+			ForceRefresh();
+		}
+
+		private void OnPanelTimer(object sender, EventArgs e)
+		{
+			RefreshPanel();
+		}
+
+		private void RefreshPanel()
+		{
+			if (panelRoot == null)
+				return;
+			try
+			{
+				// Header.
+				if (Account != null)
+				{
+					Currency cur = Account.Denomination;
+					double pnl = SessionPnl();
+					double unreal = Account.Get(AccountItem.UnrealizedProfitLoss, cur);
+					txtAccount.Text = Account.Name;
+					txtPnl.Text = Money(pnl);
+					txtPnl.Foreground = pnl > 0 ? Brushes.LimeGreen : (pnl < 0 ? Frozen(Color.FromRgb(240, 60, 60)) : Brushes.White);
+					txtUnreal.Text = "Unrealized: " + Money(unreal);
+				}
+				Position pos = GetAccountPosition();
+				txtPos.Text = pos == null ? "FLAT" : (pos.MarketPosition.ToString().ToUpper() + " " + pos.Quantity + " @ " + FormatPrice(pos.AveragePrice));
+
+				// Signal buttons.
+				for (int t = 0; t < 4; t++)
+				{
+					PAAFArm a = arm[t];
+					if (a == PAAFArm.Off)
+						SetBtn(btnSig[t], SigName[t] + " Off", OffBg, Color.FromRgb(200, 200, 200));
+					else
+					{
+						Color c = SigColor(t);
+						SetBtn(btnSig[t], (a == PAAFArm.Single ? "Single " : "Repeat ") + SigName[t], c, TextColorFor(c));
+					}
+				}
+				int cc = confCount;
+				SetBtn(btnConf, cc == 0 ? "Confirmation candles: Off" : ("Confirmation candles: " + cc), cc == 0 ? OffBg : Color.FromRgb(106, 90, 205), Colors.White);
+
+				// Filters.
+				SetBtn(btnEma, "EMA " + (emaOn ? "ON" : "OFF"), emaOn ? Color.FromRgb(20, 140, 160) : OffBg, Colors.White);
+				SetBtn(btnMacd, "MACD " + (macdOn ? "ON" : "OFF"), macdOn ? Color.FromRgb(20, 140, 160) : OffBg, Colors.White);
+				SetBtn(btnTime, "TIME " + (timeOn ? "ON" : "OFF"), timeOn ? Color.FromRgb(20, 140, 160) : OffBg, Colors.White);
+
+				BarRec lr = lastRec;
+				if (lr != null)
+				{
+					string zone = lr.Macd >= MacdHighLevel ? "Short zone" : (lr.Macd <= MacdLowLevel ? "Long zone" : "No zone");
+					txtMacd.Text = "MACD 0-100: " + lr.Macd.ToString("0", CultureInfo.InvariantCulture) + "  -  " + zone + (macdOn ? "" : " (filter off)");
+					txtMacd.Foreground = lr.Macd >= MacdHighLevel ? Frozen(Color.FromRgb(240, 70, 70)) : (lr.Macd <= MacdLowLevel ? Brushes.LimeGreen : Frozen(Color.FromRgb(200, 200, 200)));
+				}
+				txtWindow.Text = "EMA " + EmaPeriod + "  |  MACD " + MacdFast + "," + MacdSlow + "," + MacdSmooth + " / " + MacdLookback
+					+ " (short >= " + MacdHighLevel + ", long <= " + MacdLowLevel + ")\nTime window " + StartTime + " - " + EndTime;
+
+				// Trail.
+				int tm = trailMode;
+				SetBtn(btnTrail, "Trail: " + TrailLabel(tm), tm == 0 ? OffBg : Color.FromRgb(20, 140, 160), Colors.White);
+
+				// Limits.
+				txtLimits.Text = "Max profit: " + (MaxProfit > 0 ? Money(MaxProfit) : "Off") + "    Max loss: " + (MaxLoss > 0 ? Money(MaxLoss) : "Off");
+				if (halted)
+				{
+					txtHalt.Text = haltReason.ToUpper() + " HIT\nTRADING HALTED";
+					haltBox.Background = Frozen(haltReason == "Max Profit" ? Color.FromRgb(0, 100, 0) : Color.FromRgb(139, 0, 0));
+					haltBox.Visibility = Visibility.Visible;
+				}
+				else
+					haltBox.Visibility = Visibility.Collapsed;
+
+				// Status.
+				string pend = "";
+				try { pend = string.Join(", ", pending.ToList().Select(p => SigName[p.Type] + " (" + p.Remaining + " more)")); } catch { }
+				txtStatus.Text = (string.IsNullOrEmpty(pend) ? "" : "Waiting: " + pend + "\n") + statusText;
+
+				// Chart test.
+				if (shownTestVersion != testVersion)
+				{
+					shownTestVersion = testVersion;
+					RenderTestGrid();
+				}
+			}
+			catch (Exception ex)
+			{
+				Print(Name + " panel refresh: " + ex.Message);
+			}
+		}
+
+		private void RenderTestGrid()
+		{
+			TestRow[] rows = testRows;
+			if (rows == null || testGrid == null)
+				return;
+
+			double stopT = simStopTicks > 0 ? simStopTicks : TestStopTicks;
+			double tgtT = simTargetTicks > 0 ? simTargetTicks : TestTargetTicks;
+			double qty = simQty > 0 ? simQty : TestQuantity;
+			txtTestHeader.Text = testCandles + " candles   SL " + stopT + "t   TP " + (tgtT > 0 ? tgtT + "t" : "none") + "   x" + qty
+				+ "\nfrom " + (simSource == "ATM" || simSource == "ATM file" ? "ATM template" : "fallback settings")
+				+ "   |   Conf " + confCount + "   Trail " + TrailLabel(trailMode);
+
+			testGrid.Children.Clear();
+			testGrid.RowDefinitions.Clear();
+			string[] head = { "Pattern", "Trades", "Win %", "Net" };
+			AddRow(0, head, Color.FromRgb(150, 150, 150), true, null);
+
+			for (int t = 0; t <= 4; t++)
+			{
+				TestRow r = rows[t];
+				string name = t < 4 ? SigLabel[t] : "ALL";
+				string win = r.Trades > 0 ? (100.0 * r.Wins / r.Trades).ToString("0", CultureInfo.InvariantCulture) + "%" : "-";
+				string[] cells = { name, r.Trades.ToString(), win, r.Trades > 0 ? Money(r.Net) : "-" };
+				AddRow(t + 1, cells, Color.FromRgb(220, 220, 220), t == 4, t < 4 ? (Color?)SigColor(t) : null);
+				TextBlock net = testGrid.Children[testGrid.Children.Count - 1] as TextBlock;
+				if (net != null && r.Trades > 0)
+					net.Foreground = r.Net >= 0 ? Brushes.LimeGreen : Frozen(Color.FromRgb(240, 70, 70));
+			}
+
+			TestRow all = rows[4];
+			string pf = all.GrossLoss > 0 ? (all.GrossWin / all.GrossLoss).ToString("0.00", CultureInfo.InvariantCulture) : (all.GrossWin > 0 ? "inf" : "-");
+			testGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+			TextBlock pfLine = new TextBlock { Text = "ALL = all 4 patterns together, one trade at a time.   Profit factor: " + pf,
+				FontSize = 10.5 * ui, Foreground = Frozen(Color.FromRgb(170, 170, 170)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3 * ui, 0, 0) };
+			Grid.SetRow(pfLine, 6);
+			Grid.SetColumnSpan(pfLine, 4);
+			testGrid.Children.Add(pfLine);
+		}
+
+		private void AddRow(int row, string[] cells, Color fg, bool bold, Color? marker)
+		{
+			testGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+			for (int c = 0; c < cells.Length; c++)
+			{
+				TextBlock tb = new TextBlock
+				{
+					Text = cells[c],
+					FontSize = 11 * ui,
+					FontFamily = new FontFamily("Consolas"),
+					FontWeight = bold ? FontWeights.Bold : FontWeights.Normal,
+					Foreground = Frozen(c == 0 && marker.HasValue ? marker.Value : fg),
+					HorizontalAlignment = c == 0 ? HorizontalAlignment.Left : HorizontalAlignment.Right,
+					Margin = new Thickness(0, 1 * ui, 0, 1 * ui)
+				};
+				if (c == 0 && marker.HasValue && marker.Value.R + marker.Value.G + marker.Value.B < 200)
+					tb.Foreground = Frozen(Color.FromRgb((byte)Math.Min(255, marker.Value.R + 90), (byte)Math.Min(255, marker.Value.G + 90), (byte)Math.Min(255, marker.Value.B + 90)));
+				Grid.SetRow(tb, row);
+				Grid.SetColumn(tb, c);
+				testGrid.Children.Add(tb);
+			}
+		}
+
+		#region ATM selector
+
+		private void OnAtmSelectorLoaded(object sender, RoutedEventArgs e)
+		{
+			if (atmSelector == null || Account == null)
+				return;
+			atmFilling = true;
+			try
+			{
+				atmSelector.SetValue(global::NinjaTrader.Gui.NinjaScript.AtmStrategy.AtmStrategySelector.InstrumentProperty, Instrument);
+				if (atmSelector.GetValue(global::NinjaTrader.Gui.NinjaScript.AtmStrategy.AtmStrategySelector.AccountProperty) == Account)
+					atmSelector.SetValue(global::NinjaTrader.Gui.NinjaScript.AtmStrategy.AtmStrategySelector.AccountProperty, null);
+				atmSelector.SetValue(global::NinjaTrader.Gui.NinjaScript.AtmStrategy.AtmStrategySelector.AccountProperty, Account);
+			}
+			catch (Exception ex)
+			{
+				Print(Name + " ATM selector: " + ex.Message);
+			}
+			finally
+			{
+				atmFilling = false;
+			}
+			RestoreAtmSelection();
+		}
+
+		/// <summary>Selects the saved template in the list once it has filled (it fills asynchronously).</summary>
+		private void RestoreAtmSelection()
+		{
+			if (atmSelector == null || string.IsNullOrWhiteSpace(liveTemplate))
+				return;
+			if (atmRestoreTimer != null)
+				atmRestoreTimer.Stop();
+
+			int attempts = 0;
+			atmRestoreTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+			atmRestoreTimer.Tick += delegate
+			{
+				try
+				{
+					if (atmSelector == null || ++attempts > 20)
+					{
+						atmRestoreTimer.Stop();
+						return;
+					}
+					AtmStrategy sel = atmSelector.SelectedAtmStrategy;
+					if (sel != null && string.Equals(sel.DisplayName, liveTemplate, StringComparison.OrdinalIgnoreCase))
+					{
+						atmRestoreTimer.Stop();
+						LoadSimParamsFromAtm(sel);
+						OnDataThread(RunTest);
+						return;
+					}
+					foreach (object item in atmSelector.Items)
+					{
+						AtmStrategy a = item as AtmStrategy;
+						if (a != null && string.Equals(a.DisplayName, liveTemplate, StringComparison.OrdinalIgnoreCase))
+						{
+							atmSelector.SelectedItem = a;		// fires OnAtmSelectionChanged
+							atmRestoreTimer.Stop();
+							return;
+						}
+					}
+				}
+				catch
+				{
+					atmRestoreTimer.Stop();
+				}
+			};
+			atmRestoreTimer.Start();
+		}
+
+		private void OnAtmSelectionChanged(object sender, SelectionChangedEventArgs e)
+		{
+			try
+			{
+				if (atmSelector == null || atmFilling)
+					return;
+				AtmStrategy sel = atmSelector.SelectedAtmStrategy;
+				if (sel == null)
+					return;
+				string name = sel.DisplayName;
+				if (!string.IsNullOrEmpty(name) && name != liveTemplate)
+				{
+					if (!PAAFAtmTemplateConverter.ListTemplates().Contains(name))
+					{
+						SetStatus("'" + name + "' is not a saved ATM template - save it first");
+						return;
+					}
+					liveTemplate = name;
+					AtmTemplate = name;
+					SetStatus("ATM template: " + name);
+				}
+				LoadSimParamsFromAtm(sel);
+				OnDataThread(RunTest);
+			}
+			catch (Exception ex)
+			{
+				Print(Name + " ATM selection: " + ex.Message);
+			}
+		}
+
+		#endregion
+
+		#endregion
+
+		#region Properties
+
+		[TypeConverter(typeof(PAAFAtmTemplateConverter))]
+		[Display(Name = "ATM template", Order = 1, GroupName = "01. Execution", Description = "ATM template used for every entry. Can also be changed from the panel's list while running.")]
+		public string AtmTemplate { get; set; }
+
+		[Range(1, 100)]
+		[Display(Name = "Doji % (continuation)", Order = 1, GroupName = "02. Signals", Description = "A continuation candle is a Heiken Ashi candle whose body is no more than this % of its range.")]
+		public int DojiPercent { get; set; }
+
+		[Range(0, 3)]
+		[Display(Name = "Confirmation candles at start", Order = 2, GroupName = "02. Signals", Description = "0-3. Can be changed from the panel.")]
+		public int DefaultConfirmationCandles { get; set; }
+
+		[Display(Name = "Show signal labels", Order = 3, GroupName = "02. Signals")]
+		public bool ShowSignalLabels { get; set; }
+
+		[Display(Name = "Show filtered signals (faded)", Order = 4, GroupName = "02. Signals", Description = "Signals blocked by the EMA / MACD / time filter are drawn faded so you can see why no trade was taken.")]
+		public bool ShowFilteredSignals { get; set; }
+
+		[XmlIgnore]
+		[Display(Name = "Buy Long color", Order = 5, GroupName = "02. Signals")]
+		public Brush BuyColor { get; set; }
+		[Browsable(false)]
+		public string BuyColorSerialize { get { return Serialize.BrushToString(BuyColor); } set { BuyColor = Serialize.StringToBrush(value); } }
+
+		[XmlIgnore]
+		[Display(Name = "Sell Short color", Order = 6, GroupName = "02. Signals")]
+		public Brush SellColor { get; set; }
+		[Browsable(false)]
+		public string SellColorSerialize { get { return Serialize.BrushToString(SellColor); } set { SellColor = Serialize.StringToBrush(value); } }
+
+		[XmlIgnore]
+		[Display(Name = "Continue Long color", Order = 7, GroupName = "02. Signals")]
+		public Brush ContLongColor { get; set; }
+		[Browsable(false)]
+		public string ContLongColorSerialize { get { return Serialize.BrushToString(ContLongColor); } set { ContLongColor = Serialize.StringToBrush(value); } }
+
+		[XmlIgnore]
+		[Display(Name = "Continue Short color", Order = 8, GroupName = "02. Signals")]
+		public Brush ContShortColor { get; set; }
+		[Browsable(false)]
+		public string ContShortColorSerialize { get { return Serialize.BrushToString(ContShortColor); } set { ContShortColor = Serialize.StringToBrush(value); } }
+
+		[Display(Name = "Use Heiken Ashi", Order = 1, GroupName = "03. SMM match", Description = "Same as 'Use Heiken Ashi Chart' in SMM - Main.")]
+		public bool UseHeikenAshi { get; set; }
+
+		[Display(Name = "Candle colour (trend)", Order = 2, GroupName = "03. SMM match", Description = "Same as 'Match Candle Colors To' in SMM - Main. CandleBody = candle coloring matching disabled.")]
+		public PAAFCandleColoring CandleColoring { get; set; }
+
+		[Display(Name = "EMA filter on at start", Order = 1, GroupName = "04. Filters")]
+		public bool EmaFilterOnAtStart { get; set; }
+
+		[Range(1, 1000)]
+		[Display(Name = "EMA period", Order = 2, GroupName = "04. Filters", Description = "Long only when the candle closes above this EMA, short only below.")]
+		public int EmaPeriod { get; set; }
+
+		[Display(Name = "MACD filter on at start", Order = 3, GroupName = "04. Filters")]
+		public bool MacdFilterOnAtStart { get; set; }
+
+		[Range(1, 200)]
+		[Display(Name = "MACD fast", Order = 4, GroupName = "04. Filters")]
+		public int MacdFast { get; set; }
+
+		[Range(1, 200)]
+		[Display(Name = "MACD slow", Order = 5, GroupName = "04. Filters")]
+		public int MacdSlow { get; set; }
+
+		[Range(1, 200)]
+		[Display(Name = "MACD smooth", Order = 6, GroupName = "04. Filters")]
+		public int MacdSmooth { get; set; }
+
+		[Range(2, 5000)]
+		[Display(Name = "MACD 0-100 lookback (N)", Order = 7, GroupName = "04. Filters", Description = "The MACD Avg line is rescaled between its highest (100) and lowest (0) value of the last N candles.")]
+		public int MacdLookback { get; set; }
+
+		[Range(0, 100)]
+		[Display(Name = "MACD short level (>=)", Order = 8, GroupName = "04. Filters")]
+		public double MacdHighLevel { get; set; }
+
+		[Range(0, 100)]
+		[Display(Name = "MACD long level (<=)", Order = 9, GroupName = "04. Filters")]
+		public double MacdLowLevel { get; set; }
+
+		[Display(Name = "Trail at start", Order = 1, GroupName = "05. Trail", Description = "Can be changed from the panel. Candles: stop follows the lowest low (long) / highest high (short) of the last 1-4 candles. Bollinger: follows the middle band.")]
+		public PAAFTrailMode TrailAtStart { get; set; }
+
+		[Range(-100, 1000)]
+		[Display(Name = "Candle trail buffer (ticks)", Order = 2, GroupName = "05. Trail")]
+		public int CandleTrailBufferTicks { get; set; }
+
+		[Range(2, 500)]
+		[Display(Name = "Bollinger period", Order = 3, GroupName = "05. Trail", Description = "Period of the Bollinger middle band (SMA). Match your Bollinger indicator (15).")]
+		public int BollingerPeriod { get; set; }
+
+		[Range(-100, 1000)]
+		[Display(Name = "Bollinger trail buffer (ticks)", Order = 4, GroupName = "05. Trail")]
+		public int BollingerTrailBufferTicks { get; set; }
+
+		[Display(Name = "Time filter on at start", Order = 1, GroupName = "06. Time window")]
+		public bool TimeFilterOnAtStart { get; set; }
+
+		[Display(Name = "Start time (HH:mm)", Order = 2, GroupName = "06. Time window")]
+		public string StartTime { get; set; }
+
+		[Display(Name = "End time (HH:mm)", Order = 3, GroupName = "06. Time window")]
+		public string EndTime { get; set; }
+
+		[Range(0, double.MaxValue)]
+		[Display(Name = "Max profit $ (0 = off)", Order = 1, GroupName = "07. Max profit / loss", Description = "Account realized + open PnL for the session. When reached: flatten this instrument and stop trading until the next session.")]
+		public double MaxProfit { get; set; }
+
+		[Range(0, double.MaxValue)]
+		[Display(Name = "Max loss $ (0 = off)", Order = 2, GroupName = "07. Max profit / loss", Description = "Enter a positive number.")]
+		public double MaxLoss { get; set; }
+
+		[Range(0, int.MaxValue)]
+		[Display(Name = "Test last N candles (0 = all)", Order = 1, GroupName = "08. Chart test")]
+		public int TestBars { get; set; }
+
+		[Range(1, 100000)]
+		[Display(Name = "Fallback stop (ticks)", Order = 2, GroupName = "08. Chart test", Description = "Used only when the ATM template's stop cannot be read.")]
+		public int TestStopTicks { get; set; }
+
+		[Range(0, 100000)]
+		[Display(Name = "Fallback target (ticks, 0 = none)", Order = 3, GroupName = "08. Chart test")]
+		public int TestTargetTicks { get; set; }
+
+		[Range(1, 1000)]
+		[Display(Name = "Fallback quantity", Order = 4, GroupName = "08. Chart test")]
+		public int TestQuantity { get; set; }
+
+		[Display(Name = "Show position labels", Order = 1, GroupName = "09. Position labels", Description = "Entry / stop / target labels with ticks and $ for the open position.")]
+		public bool ShowPositionLabels { get; set; }
+
+		[Range(0, 2000)]
+		[Display(Name = "Gap from right edge (px)", Order = 2, GroupName = "09. Position labels", Description = "Raise it if the labels overlap NinjaTrader's own order labels.")]
+		public int PositionLabelGap { get; set; }
+
+		[Range(0.6, 2.0)]
+		[Display(Name = "Panel scale", Order = 1, GroupName = "10. Panel")]
+		public double PanelScale { get; set; }
+
+		#endregion
+
+		#region Helpers
+
+		private void SetStatus(string text)
+		{
+			statusText = DateTime.Now.ToString("HH:mm:ss") + "  " + text;
+			Print(Name + " " + Instrument.FullName + ": " + text);
+		}
+
+		private string FormatPrice(double price)
+		{
+			return Instrument.MasterInstrument.FormatPrice(price);
+		}
+
+		private static string Money(double v)
+		{
+			return (v < 0 ? "-$" : "$") + Math.Abs(v).ToString("N2", CultureInfo.InvariantCulture);
+		}
+
+		/// <summary>Runs an action on the strategy's data thread (safe from the panel buttons).</summary>
+		private void OnDataThread(Action action)
+		{
+			try
+			{
+				TriggerCustomEvent(o => action(), null);
+			}
+			catch (Exception ex)
+			{
+				Print(Name + " event error: " + ex.Message);
+			}
+		}
+
+		#endregion
+	}
+}

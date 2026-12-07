@@ -13,6 +13,7 @@
 //  Needs       : Indicators/PAAFMacd100.cs (shares the MACD 0-100 maths).
 //  History     : 07-Dec-2026  1.0  Initial version.
 //                07-Dec-2026  1.1  Chart test: BUY+SELL row (Buy Long + Sell Short together).
+//                07-Dec-2026  1.2  Time window start / end adjustable from the panel.
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -73,7 +74,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 	public class PAAF : Strategy
 	{
-		public const string Version = "1.1";
+		public const string Version = "1.2";
 
 		#region Signal constants
 
@@ -1211,7 +1212,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 		private DispatcherTimer panelTimer, atmRestoreTimer;
 		private global::NinjaTrader.Gui.NinjaScript.AtmStrategy.AtmStrategySelector atmSelector;
 		private bool atmFilling;
-		private TextBlock txtAccount, txtPnl, txtUnreal, txtPos, txtMacd, txtWindow, txtStatus, txtLimits, txtHalt, txtTestHeader;
+		private TextBlock txtAccount, txtPnl, txtUnreal, txtPos, txtMacd, txtWindow, txtStatus, txtLimits, txtHalt, txtTestHeader, txtStart, txtEnd;
 		private Border haltBox;
 		private readonly Border[] btnSig = new Border[4];
 		private Border btnConf, btnEma, btnMacd, btnTime, btnTrail, btnFlatten;
@@ -1302,6 +1303,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 				txtMacd = InfoLine("MACD 0-100: -");
 				txtMacd.FontWeight = FontWeights.Bold;
 				sec.Children.Add(txtMacd);
+				sec.Children.Add(TimeStepRow("Start", true));
+				sec.Children.Add(TimeStepRow("End", false));
 				txtWindow = InfoLine("");
 				sec.Children.Add(txtWindow);
 
@@ -1493,6 +1496,65 @@ namespace NinjaTrader.NinjaScript.Strategies
 			b.BorderBrush = Frozen(Color.FromArgb(160, 255, 255, 255));
 		}
 
+		/// <summary>One line of the time window: label, -1h, -15m, time, +15m, +1h.</summary>
+		private Grid TimeStepRow(string label, bool isStart)
+		{
+			Grid g = new Grid { Margin = new Thickness(0, 2 * ui, 0, 0) };
+			g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.2, GridUnitType.Star) });
+			g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+			g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+			g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
+			g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+			g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+			TextBlock name = InfoLine(label);
+			name.VerticalAlignment = VerticalAlignment.Center;
+			Grid.SetColumn(name, 0);
+			g.Children.Add(name);
+
+			TextBlock value = new TextBlock { FontSize = 12 * ui, FontWeight = FontWeights.Bold, FontFamily = new FontFamily("Consolas"), Foreground = Brushes.White,
+				HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+			Grid.SetColumn(value, 3);
+			g.Children.Add(value);
+			if (isStart) txtStart = value; else txtEnd = value;
+
+			int[] steps = { -60, -15, 15, 60 };
+			string[] texts = { "-1h", "-15", "+15", "+1h" };
+			int[] cols = { 1, 2, 4, 5 };
+			for (int k = 0; k < 4; k++)
+			{
+				int step = steps[k];
+				Border b = MakeBtn(texts[k], delegate { StepTime(isStart, step); });
+				b.Padding = new Thickness(1 * ui, 3 * ui, 1 * ui, 3 * ui);
+				TextBlock bt = b.Child as TextBlock;
+				if (bt != null) bt.FontSize = 10 * ui;
+				Grid.SetColumn(b, cols[k]);
+				g.Children.Add(b);
+			}
+			return g;
+		}
+
+		/// <summary>Moves the start or end of the time window; takes effect from the next candle and re-runs the chart test.</summary>
+		private void StepTime(bool isStart, int minutes)
+		{
+			TimeSpan t;
+			string cur = isStart ? StartTime : EndTime;
+			if (!TimeSpan.TryParse(cur, CultureInfo.InvariantCulture, out t))
+				t = isStart ? TimeSpan.Zero : new TimeSpan(17, 0, 0);
+			int total = ((int)t.TotalMinutes + minutes) % 1440;
+			if (total < 0) total += 1440;
+			string text = (total / 60).ToString("00") + ":" + (total % 60).ToString("00");
+			if (isStart) StartTime = text; else EndTime = text;
+			SetStatus("Time window " + StartTime + " - " + EndTime + (timeOn ? "" : " (TIME filter is off)"));
+			OnUiChanged(true);
+		}
+
+		private static string NormTime(string s)
+		{
+			TimeSpan t;
+			return TimeSpan.TryParse(s, CultureInfo.InvariantCulture, out t) ? t.ToString(@"hh\:mm") : "--:--";
+		}
+
 		private void CycleArm(int t)
 		{
 			PAAFArm a = arm[t];
@@ -1560,7 +1622,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 					txtMacd.Foreground = lr.Macd >= MacdHighLevel ? Frozen(Color.FromRgb(240, 70, 70)) : (lr.Macd <= MacdLowLevel ? Brushes.LimeGreen : Frozen(Color.FromRgb(200, 200, 200)));
 				}
 				txtWindow.Text = "EMA " + EmaPeriod + "  |  MACD " + MacdFast + "," + MacdSlow + "," + MacdSmooth + " / " + MacdLookback
-					+ " (short >= " + MacdHighLevel + ", long <= " + MacdLowLevel + ")\nTime window " + StartTime + " - " + EndTime;
+					+ " (short >= " + MacdHighLevel + ", long <= " + MacdLowLevel + ")";
+				txtStart.Text = NormTime(StartTime);
+				txtEnd.Text = NormTime(EndTime);
 
 				// Trail.
 				int tm = trailMode;

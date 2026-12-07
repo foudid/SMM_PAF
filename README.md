@@ -40,7 +40,7 @@ Every pattern is drawn on the chart. Patterns blocked by a filter are drawn **fa
 - **Filters**
   - **EMA**: long only if the candle closes above the EMA (100), short only below.
   - **MACD**: the MACD(10,14,6) *Avg* line rescaled 0-100 over the last N candles (100 = its highest, 0 = its lowest). Short only when ≥ 90, long only when ≤ 10, nothing in between. Live value shown under the buttons.
-  - **TIME**: only trade between start and end time.
+  - **TIME**: only trade between start and end time. Change **Start** / **End** directly in the panel with the −1h / −15 / +15 / +1h buttons (no need to disable the strategy). Times are in NinjaTrader's time zone (candle time); a window like 22:00 → 06:00 over midnight works.
 - **Order** – ATM template list (entry is a market order on candle close, then the ATM manages it) and **FLATTEN**.
 - **Trail stop** – Off / 1 / 2 / 3 / 4 candles / Bollinger. After each candle close the stop moves to the lowest low (long) or highest high (short) of the last N candles, or to the Bollinger middle band (SMA 15), plus the buffer. It only moves in your favour and waits if the new stop would be through the market. It also trails a manual position on the same account and instrument.
   **Use an ATM template without its own auto-trail / auto-breakeven when PAAF trails**, or they will fight.

@@ -18,6 +18,7 @@
 //                07-Dec-2026  1.4  Daily profit / loss adjustable in the panel and applied in the chart test + optimizer.
 //                07-Dec-2026  1.5  Optimizer: ranking choice (default weakest PF of train / test), hide test losers, card for your own SL / TP.
 //                07-Dec-2026  1.6  Optimizer: daily profit / loss search, "net per $ of drawdown" ranking.
+//                07-Dec-2026  1.7  Chart test: daily limits also close the open trade at the limit price, as live does.
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -78,7 +79,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 	public class PAAF : Strategy
 	{
-		public const string Version = "1.6";
+		public const string Version = "1.7";
 
 		#region Signal constants
 
@@ -895,18 +896,41 @@ namespace NinjaTrader.NinjaScript.Strategies
 				}
 
 				// 1. Exits during the candle. If stop and target are both inside one candle the stop counts.
+				//    Like live, the daily limits also act on the open trade: the day is flattened at the price
+				//    where the session's P&L (closed trades + this trade) reaches +dayProfit or -dayLoss.
 				if (inPos)
 				{
+					double effStop = stop;
+					double effTarget = targetTicks > 0 ? target : double.NaN;
+					double perPoint = pv * qty;
+					if (perPoint > 0)
+					{
+						if (dayProfit > 0)
+						{
+							double need = Math.Max(0, dayProfit - dayPnl);
+							double dayTp = entry + (isLong ? 1 : -1) * Math.Ceiling(need / perPoint / tick - 1e-9) * tick;
+							if (double.IsNaN(effTarget) || (isLong ? dayTp < effTarget : dayTp > effTarget))
+								effTarget = dayTp;
+						}
+						if (dayLoss > 0)
+						{
+							double room = Math.Max(0, dayLoss + dayPnl);
+							double daySl = entry - (isLong ? 1 : -1) * Math.Ceiling(room / perPoint / tick - 1e-9) * tick;
+							if (isLong ? daySl > effStop : daySl < effStop)
+								effStop = daySl;
+						}
+					}
+
 					double exit = double.NaN;
 					if (isLong)
 					{
-						if (r.L <= stop) exit = stop;
-						else if (targetTicks > 0 && r.H >= target) exit = target;
+						if (r.L <= effStop) exit = effStop;
+						else if (!double.IsNaN(effTarget) && r.H >= effTarget) exit = effTarget;
 					}
 					else
 					{
-						if (r.H >= stop) exit = stop;
-						else if (targetTicks > 0 && r.L <= target) exit = target;
+						if (r.H >= effStop) exit = effStop;
+						else if (!double.IsNaN(effTarget) && r.L <= effTarget) exit = effTarget;
 					}
 
 					if (!double.IsNaN(exit))
@@ -922,8 +946,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 						inPos = false;
 
 						dayPnl += pnl;
-						if (!dayStopped && dayProfit > 0 && dayPnl >= dayProfit) { dayStopped = true; row.ProfitDays++; }
-						else if (!dayStopped && dayLoss > 0 && dayPnl <= -dayLoss) { dayStopped = true; row.LossDays++; }
+						if (!dayStopped && dayProfit > 0 && dayPnl >= dayProfit - 1e-6) { dayStopped = true; row.ProfitDays++; }
+						else if (!dayStopped && dayLoss > 0 && dayPnl <= -dayLoss + 1e-6) { dayStopped = true; row.LossDays++; }
 					}
 					else if (trail != 0)
 					{

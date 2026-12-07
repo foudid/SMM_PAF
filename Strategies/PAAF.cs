@@ -14,6 +14,7 @@
 //  History     : 07-Dec-2026  1.0  Initial version.
 //                07-Dec-2026  1.1  Chart test: BUY+SELL row (Buy Long + Sell Short together).
 //                07-Dec-2026  1.2  Time window start / end adjustable from the panel.
+//                07-Dec-2026  1.3  Optimizer: stop x target grid with train / test split, best 5, CSV export.
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -74,7 +75,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 	public class PAAF : Strategy
 	{
-		public const string Version = "1.2";
+		public const string Version = "1.3";
 
 		#region Signal constants
 
@@ -122,6 +123,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 		{
 			public int Trades, Wins;
 			public double Net, GrossWin, GrossLoss;
+			public double MaxDD;				// worst peak-to-trough of closed-trade equity ($, positive)
+
+			public double PF { get { return GrossLoss > 0 ? GrossWin / GrossLoss : (GrossWin > 0 ? 999 : 0); } }
 		}
 
 		#endregion
@@ -252,6 +256,16 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 				// 10 Panel
 				PanelScale						= 1.0;
+
+				// 11 Optimizer
+				OptStopMin						= 20;
+				OptStopMax						= 200;
+				OptStopStep						= 10;
+				OptTargetMin					= 20;
+				OptTargetMax					= 600;
+				OptTargetStep					= 20;
+				OptMinTrades					= 30;
+				OptTrainPercent					= 70;
 			}
 			else if (State == State.DataLoaded)
 			{
@@ -440,11 +454,27 @@ namespace NinjaTrader.NinjaScript.Strategies
 			return r.Color == -1 && r.C < Math.Min(r.SO, r.SC);
 		}
 
+		private class TimeWindow
+		{
+			public string StartText, EndText;
+			public TimeSpan Start, End;
+			public bool Valid;
+		}
+		private TimeWindow timeWindowCache;
+
 		private bool InTimeWindow(DateTime t)
 		{
-			TimeSpan s, e;
-			if (!TimeSpan.TryParse(StartTime, CultureInfo.InvariantCulture, out s) || !TimeSpan.TryParse(EndTime, CultureInfo.InvariantCulture, out e))
+			// Parsed once per change of Start / End (the optimizer calls this millions of times).
+			TimeWindow w = timeWindowCache;
+			if (w == null || w.StartText != StartTime || w.EndText != EndTime)
+			{
+				w = new TimeWindow { StartText = StartTime, EndText = EndTime };
+				w.Valid = TimeSpan.TryParse(StartTime, CultureInfo.InvariantCulture, out w.Start) && TimeSpan.TryParse(EndTime, CultureInfo.InvariantCulture, out w.End);
+				timeWindowCache = w;
+			}
+			if (!w.Valid)
 				return true;
+			TimeSpan s = w.Start, e = w.End;
 			TimeSpan now = t.TimeOfDay;
 			if (s <= e)
 				return now >= s && now <= e;
@@ -822,6 +852,14 @@ namespace NinjaTrader.NinjaScript.Strategies
 		private TestRow Simulate(List<BarRec> list, int start, int mask, bool useEma, bool useMacd, bool useTime,
 			int conf, int trail, double stopTicks, double targetTicks, double qty)
 		{
+			return Simulate(list, start, list.Count, mask, useEma, useMacd, useTime, conf, trail, stopTicks, targetTicks, qty);
+		}
+
+		/// <summary>Simulates bars [start, end). A trade still open at 'end' is not counted.</summary>
+		private TestRow Simulate(List<BarRec> list, int start, int end, int mask, bool useEma, bool useMacd, bool useTime,
+			int conf, int trail, double stopTicks, double targetTicks, double qty)
+		{
+			double equity = 0, peak = 0;
 			TestRow row		= new TestRow();
 			double tick		= TickSize;
 			double pv		= Instrument.MasterInstrument.PointValue;
@@ -829,7 +867,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			double entry	= 0, stop = 0, target = 0;
 			List<Pending> pend = new List<Pending>();
 
-			for (int i = start; i < list.Count; i++)
+			for (int i = Math.Max(0, start); i < Math.Min(end, list.Count); i++)
 			{
 				BarRec r = list[i];
 				if (r == null)
@@ -857,6 +895,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 						row.Net += pnl;
 						if (pnl > 0) { row.Wins++; row.GrossWin += pnl; }
 						else row.GrossLoss -= pnl;
+						equity += pnl;
+						peak = Math.Max(peak, equity);
+						row.MaxDD = Math.Max(row.MaxDD, peak - equity);
 						inPos = false;
 					}
 					else if (trail != 0)
@@ -1350,6 +1391,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 				note.Foreground = Frozen(Color.FromRgb(130, 130, 130));
 				sec.Children.Add(note);
 
+				// ---- Optimizer ----
+				BuildOptimizerSection(Section(root, "OPTIMIZER  (best stop / target)"));
+
 				// ---- Status ----
 				sec = Section(root, "STATUS");
 				txtStatus = InfoLine("");
@@ -1652,6 +1696,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 					shownTestVersion = testVersion;
 					RenderTestGrid();
 				}
+
+				RefreshOptimizer();
 			}
 			catch (Exception ex)
 			{
@@ -1669,7 +1715,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			double tgtT = simTargetTicks > 0 ? simTargetTicks : TestTargetTicks;
 			double qty = simQty > 0 ? simQty : TestQuantity;
 			txtTestHeader.Text = testCandles + " candles   SL " + stopT + "t   TP " + (tgtT > 0 ? tgtT + "t" : "none") + "   x" + qty
-				+ "\nfrom " + (simSource == "ATM" || simSource == "ATM file" ? "ATM template" : "fallback settings")
+				+ "\nfrom " + (simSource == "ATM" || simSource == "ATM file" ? "ATM template" : (simSource.StartsWith("Optimizer") ? simSource : "fallback settings"))
 				+ "   |   Conf " + confCount + "   Trail " + TrailLabel(trailMode);
 
 			testGrid.Children.Clear();
@@ -1833,6 +1879,294 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 		#endregion
 
+		#region Optimizer
+
+		private class OptResult
+		{
+			public double Stop, Target;
+			public TestRow Train, Test;
+		}
+
+		private volatile bool optRunning;
+		private volatile int optVersion;
+		private int shownOptVersion = -1;
+		private List<OptResult> optAll;			// every combination of the last run
+		private List<OptResult> optTop;			// best 5 (ranked on the train part)
+		private string optInfo = "Pick a row and press Run.";
+		private int optRow = 2;					// index into TestMasks / TestNames - default BUY+SELL
+		private string optLastFile;
+		private string optRunDesc = "";
+
+		private Border btnOptRow, btnOptRun, btnOptExport, btnOptFolder, btnOptUseAtm;
+		private TextBlock txtOptInfo;
+		private StackPanel optList;
+
+		private void BuildOptimizerSection(StackPanel sec)
+		{
+			btnOptRow = MakeBtn("", delegate { optRow = (optRow + 1) % TestMasks.Length; });
+			sec.Children.Add(btnOptRow);
+
+			btnOptRun = MakeBtn("RUN OPTIMIZER", delegate { StartOptimizer(); });
+			sec.Children.Add(btnOptRun);
+
+			txtOptInfo = InfoLine("");
+			sec.Children.Add(txtOptInfo);
+
+			optList = new StackPanel { Margin = new Thickness(0, 3 * ui, 0, 3 * ui) };
+			sec.Children.Add(optList);
+
+			Grid g = Columns(3);
+			btnOptExport	= MakeBtn("Export CSV", delegate { ExportOptimizer(); });
+			btnOptFolder	= MakeBtn("Open folder", delegate { OpenExportFolder(); });
+			btnOptUseAtm	= MakeBtn("Use ATM", delegate { UseAtmForTest(); });
+			Grid.SetColumn(btnOptExport, 0); Grid.SetColumn(btnOptFolder, 1); Grid.SetColumn(btnOptUseAtm, 2);
+			g.Children.Add(btnOptExport); g.Children.Add(btnOptFolder); g.Children.Add(btnOptUseAtm);
+			sec.Children.Add(g);
+
+			TextBlock note = InfoLine("Ranked by profit factor on the first part of the bars (train), then checked on the rest (test) it never saw. "
+				+ "Trust a combination only if the test part holds up. 'Use' puts it in the chart test - to trade it, change the stop / target of your ATM template.");
+			note.FontStyle = FontStyles.Italic;
+			note.Foreground = Frozen(Color.FromRgb(130, 130, 130));
+			sec.Children.Add(note);
+		}
+
+		private void RefreshOptimizer()
+		{
+			if (btnOptRow == null)
+				return;
+			SetBtn(btnOptRow, "Optimize: " + TestNames[optRow] + "   (click to change)", Color.FromRgb(45, 45, 60), Colors.White);
+			SetBtn(btnOptRun, optRunning ? "RUNNING..." : "RUN OPTIMIZER", optRunning ? OffBg : Color.FromRgb(20, 140, 160), Colors.White);
+			SetBtn(btnOptExport, "Export CSV", optAll != null && optAll.Count > 0 ? Color.FromRgb(60, 60, 75) : OffBg, Colors.White);
+			SetBtn(btnOptFolder, "Open folder", Color.FromRgb(60, 60, 75), Colors.White);
+			SetBtn(btnOptUseAtm, "Use ATM", simSource.StartsWith("Optimizer") ? Color.FromRgb(106, 90, 205) : Color.FromRgb(60, 60, 75), Colors.White);
+			txtOptInfo.Text = optInfo;
+
+			if (shownOptVersion == optVersion)
+				return;
+			shownOptVersion = optVersion;
+			optList.Children.Clear();
+
+			List<OptResult> top = optTop;
+			if (top == null)
+				return;
+			for (int k = 0; k < top.Count; k++)
+				optList.Children.Add(OptCard(k + 1, top[k]));
+		}
+
+		private Border OptCard(int rank, OptResult r)
+		{
+			StackPanel st = new StackPanel();
+
+			Grid head = new Grid();
+			head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+			head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+			TextBlock title = new TextBlock { Text = "#" + rank + "   SL " + r.Stop + "t   TP " + r.Target + "t", FontSize = 12 * ui, FontWeight = FontWeights.Bold,
+				Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
+			head.Children.Add(title);
+			OptResult chosen = r;
+			Border use = MakeBtn("Use", delegate { UseOptResult(chosen, rank); });
+			use.Padding = new Thickness(8 * ui, 2 * ui, 8 * ui, 2 * ui);
+			SetBtn(use, "Use", Color.FromRgb(20, 140, 160), Colors.White);
+			Grid.SetColumn(use, 1);
+			head.Children.Add(use);
+			st.Children.Add(head);
+
+			st.Children.Add(OptLine("Train", r.Train, Color.FromRgb(210, 210, 210)));
+			if (OptTrainPercent < 100)
+			{
+				Color tc = r.Test.Trades == 0 ? Color.FromRgb(150, 150, 150)
+					: (r.Test.Net > 0 && r.Test.PF >= 1.0 ? Color.FromRgb(50, 205, 50) : Color.FromRgb(240, 70, 70));
+				st.Children.Add(OptLine("Test ", r.Test, tc));
+			}
+
+			return new Border { Child = st, Background = Frozen(Color.FromRgb(34, 34, 40)), BorderBrush = Frozen(Color.FromRgb(70, 70, 85)), BorderThickness = new Thickness(1),
+				CornerRadius = new CornerRadius(3), Padding = new Thickness(5 * ui, 3 * ui, 5 * ui, 3 * ui), Margin = new Thickness(0, 2 * ui, 0, 2 * ui) };
+		}
+
+		private TextBlock OptLine(string label, TestRow t, Color fg)
+		{
+			string win = t.Trades > 0 ? (100.0 * t.Wins / t.Trades).ToString("0", CultureInfo.InvariantCulture) + "%" : "-";
+			string text = label + " " + t.Trades + "tr  " + win + "  PF " + ProfitFactor(t) + "\n      " + Money(t.Net) + "   DD -" + Money(t.MaxDD).TrimStart('-');
+			return new TextBlock { Text = text, FontSize = 10.5 * ui, FontFamily = new FontFamily("Consolas"), Foreground = Frozen(fg), Margin = new Thickness(0, 1 * ui, 0, 0) };
+		}
+
+		/// <summary>Runs the stop x target grid on a background thread, on a snapshot of the bars.</summary>
+		private void StartOptimizer()
+		{
+			if (optRunning)
+				return;
+
+			List<BarRec> snap;
+			lock (recsLock)
+				snap = new List<BarRec>(recs);
+			int n = snap.Count;
+			int start = TestBars > 0 ? Math.Max(1, n - TestBars) : 1;
+			if (n - start < 50)
+			{
+				optInfo = "Not enough bars on the chart.";
+				return;
+			}
+
+			int trainPct = Math.Max(10, Math.Min(100, OptTrainPercent));
+			int split = trainPct >= 100 ? n : start + (int)((n - start) * trainPct / 100.0);
+			int mask = TestMasks[optRow];
+			string rowName = TestNames[optRow];
+			bool useEma = emaOn, useMacd = macdOn, useTime = timeOn;
+			int conf = confCount, trail = trailMode;
+			double qty = simQty > 0 ? simQty : TestQuantity;
+
+			List<int> stops = Range(OptStopMin, OptStopMax, OptStopStep);
+			List<int> targets = Range(OptTargetMin, OptTargetMax, OptTargetStep);
+			if (stops.Count * targets.Count > 20000)
+			{
+				optInfo = "Grid too big (" + stops.Count * targets.Count + " combinations) - raise the steps.";
+				return;
+			}
+
+			DateTime from = snap[Math.Min(start, n - 1)] != null ? snap[Math.Min(start, n - 1)].Time : DateTime.MinValue;
+			DateTime cut = split < n && snap[split] != null ? snap[split].Time : DateTime.MaxValue;
+			optRunDesc = rowName + " | EMA " + (useEma ? "on" : "off") + " | MACD " + (useMacd ? "on" : "off") + " | TIME " + (useTime ? StartTime + "-" + EndTime : "off")
+				+ " | Conf " + conf + " | Trail " + TrailLabel(trail) + " | Qty " + qty;
+
+			optRunning = true;
+			optInfo = "Running " + stops.Count * targets.Count + " combinations on " + rowName + "...";
+			int minTrades = OptMinTrades;
+
+			System.Threading.Tasks.Task.Factory.StartNew(delegate
+			{
+				DateTime t0 = DateTime.Now;
+				try
+				{
+					List<OptResult> all = new List<OptResult>();
+					foreach (int sTicks in stops)
+						foreach (int tTicks in targets)
+						{
+							OptResult r = new OptResult { Stop = sTicks, Target = tTicks };
+							r.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty);
+							r.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty) : new TestRow();
+							all.Add(r);
+						}
+
+					List<OptResult> ranked = all.Where(x => x.Train.Trades >= minTrades && x.Train.Net > 0)
+						.OrderByDescending(x => x.Train.PF).ThenByDescending(x => x.Train.Net).Take(5).ToList();
+
+					optAll = all;
+					optTop = ranked;
+					string period = from.ToString("dd.MM HH:mm") + (split < n ? "  |  test from " + cut.ToString("dd.MM HH:mm") : "  |  no test part");
+					optInfo = all.Count + " combinations in " + (int)(DateTime.Now - t0).TotalMilliseconds + " ms  -  " + rowName
+						+ "\nTrain " + trainPct + "% from " + period
+						+ (ranked.Count == 0 ? "\nNo profitable combination with >= " + minTrades + " train trades. Lower 'Min trades' or widen the grid." : "");
+				}
+				catch (Exception ex)
+				{
+					optInfo = "Optimizer error: " + ex.Message;
+				}
+				finally
+				{
+					optRunning = false;
+					optVersion++;
+				}
+			});
+		}
+
+		private static List<int> Range(int from, int to, int step)
+		{
+			List<int> list = new List<int>();
+			step = Math.Max(1, step);
+			for (int v = Math.Min(from, to); v <= Math.Max(from, to); v += step)
+				list.Add(v);
+			return list;
+		}
+
+		private void UseOptResult(OptResult r, int rank)
+		{
+			simStopTicks	= r.Stop;
+			simTargetTicks	= r.Target;
+			if (simQty <= 0) simQty = TestQuantity;
+			simSource		= "Optimizer #" + rank;
+			SetStatus("Chart test now uses optimizer #" + rank + ": SL " + r.Stop + "t / TP " + r.Target + "t (your ATM is unchanged)");
+			OnUiChanged(true);
+		}
+
+		private void UseAtmForTest()
+		{
+			if (atmSelector != null && atmSelector.SelectedAtmStrategy != null)
+				LoadSimParamsFromAtm(atmSelector.SelectedAtmStrategy);
+			else
+				LoadSimParamsFromTemplateFile(liveTemplate);
+			SetStatus("Chart test back on the ATM template values");
+			OnUiChanged(true);
+		}
+
+		private string ExportFolder()
+		{
+			return Path.Combine(NinjaTrader.Core.Globals.UserDataDir, "PAAF");
+		}
+
+		private void ExportOptimizer()
+		{
+			List<OptResult> all = optAll;
+			if (all == null || all.Count == 0)
+			{
+				SetStatus("Run the optimizer first, then export");
+				return;
+			}
+			try
+			{
+				string dir = ExportFolder();
+				Directory.CreateDirectory(dir);
+				string inst = Instrument.FullName.Replace(" ", "_").Replace("/", "-");
+				string file = Path.Combine(dir, "PAAF_optimizer_" + inst + "_" + TestNames[optRow].Replace("+", "") + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".csv");
+
+				CultureInfo ci = CultureInfo.InvariantCulture;
+				System.Text.StringBuilder sb = new System.Text.StringBuilder();
+				sb.AppendLine("# PAAF optimizer;" + Instrument.FullName + ";" + BarsPeriod + ";" + optRunDesc.Replace(";", ","));
+				sb.AppendLine("rank;stop_ticks;target_ticks;train_trades;train_win_pct;train_net;train_pf;train_max_dd;test_trades;test_win_pct;test_net;test_pf;test_max_dd");
+
+				List<OptResult> top = optTop ?? new List<OptResult>();
+				foreach (OptResult r in all.OrderByDescending(x => x.Train.Trades >= OptMinTrades ? 1 : 0).ThenByDescending(x => x.Train.PF).ThenByDescending(x => x.Train.Net))
+				{
+					int rank = top.IndexOf(r) + 1;
+					sb.AppendLine(string.Join(";", new string[] {
+						rank > 0 ? rank.ToString(ci) : "",
+						r.Stop.ToString(ci), r.Target.ToString(ci),
+						r.Train.Trades.ToString(ci), WinPct(r.Train), r.Train.Net.ToString("0.00", ci), r.Train.PF.ToString("0.00", ci), r.Train.MaxDD.ToString("0.00", ci),
+						r.Test.Trades.ToString(ci), WinPct(r.Test), r.Test.Net.ToString("0.00", ci), r.Test.PF.ToString("0.00", ci), r.Test.MaxDD.ToString("0.00", ci) }));
+				}
+				File.WriteAllText(file, sb.ToString());
+				optLastFile = file;
+				SetStatus("Exported " + all.Count + " rows to " + file);
+			}
+			catch (Exception ex)
+			{
+				SetStatus("Export failed: " + ex.Message);
+			}
+		}
+
+		private static string WinPct(TestRow t)
+		{
+			return t.Trades > 0 ? (100.0 * t.Wins / t.Trades).ToString("0.0", CultureInfo.InvariantCulture) : "";
+		}
+
+		private void OpenExportFolder()
+		{
+			try
+			{
+				string dir = ExportFolder();
+				Directory.CreateDirectory(dir);
+				if (!string.IsNullOrEmpty(optLastFile) && File.Exists(optLastFile))
+					System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + optLastFile + "\"");
+				else
+					System.Diagnostics.Process.Start("explorer.exe", "\"" + dir + "\"");
+			}
+			catch (Exception ex)
+			{
+				SetStatus("Could not open folder: " + ex.Message);
+			}
+		}
+
+		#endregion
+
 		#region Properties
 
 		[TypeConverter(typeof(PAAFAtmTemplateConverter))]
@@ -1975,6 +2309,38 @@ namespace NinjaTrader.NinjaScript.Strategies
 		[Range(0.6, 2.0)]
 		[Display(Name = "Panel scale", Order = 1, GroupName = "10. Panel")]
 		public double PanelScale { get; set; }
+
+		[Range(1, 100000)]
+		[Display(Name = "Stop from (ticks)", Order = 1, GroupName = "11. Optimizer")]
+		public int OptStopMin { get; set; }
+
+		[Range(1, 100000)]
+		[Display(Name = "Stop to (ticks)", Order = 2, GroupName = "11. Optimizer")]
+		public int OptStopMax { get; set; }
+
+		[Range(1, 10000)]
+		[Display(Name = "Stop step (ticks)", Order = 3, GroupName = "11. Optimizer")]
+		public int OptStopStep { get; set; }
+
+		[Range(1, 100000)]
+		[Display(Name = "Target from (ticks)", Order = 4, GroupName = "11. Optimizer")]
+		public int OptTargetMin { get; set; }
+
+		[Range(1, 100000)]
+		[Display(Name = "Target to (ticks)", Order = 5, GroupName = "11. Optimizer")]
+		public int OptTargetMax { get; set; }
+
+		[Range(1, 10000)]
+		[Display(Name = "Target step (ticks)", Order = 6, GroupName = "11. Optimizer")]
+		public int OptTargetStep { get; set; }
+
+		[Range(1, 100000)]
+		[Display(Name = "Min trades (train part)", Order = 7, GroupName = "11. Optimizer", Description = "Combinations with fewer trades in the train part are not ranked - they are usually luck.")]
+		public int OptMinTrades { get; set; }
+
+		[Range(10, 100)]
+		[Display(Name = "Train part (% of bars)", Order = 8, GroupName = "11. Optimizer", Description = "The best stop / target are picked on the first X% of the bars, then checked on the rest (which the optimizer never saw). 100 = no check.")]
+		public int OptTrainPercent { get; set; }
 
 		#endregion
 

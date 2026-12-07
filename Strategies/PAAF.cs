@@ -17,6 +17,7 @@
 //                07-Dec-2026  1.3  Optimizer: stop x target grid with train / test split, best 5, CSV export.
 //                07-Dec-2026  1.4  Daily profit / loss adjustable in the panel and applied in the chart test + optimizer.
 //                07-Dec-2026  1.5  Optimizer: ranking choice (default weakest PF of train / test), hide test losers, card for your own SL / TP.
+//                07-Dec-2026  1.6  Optimizer: daily profit / loss search, "net per $ of drawdown" ranking.
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -77,7 +78,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 	public class PAAF : Strategy
 	{
-		public const string Version = "1.5";
+		public const string Version = "1.6";
 
 		#region Signal constants
 
@@ -270,6 +271,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 				OptTargetStep					= 20;
 				OptMinTrades					= 30;
 				OptTrainPercent					= 70;
+				OptDayProfitMax					= 1500;
+				OptDayProfitStep				= 50;
+				OptDayLossMax					= 1500;
+				OptDayLossStep					= 100;
 			}
 			else if (State == State.DataLoaded)
 			{
@@ -1974,6 +1979,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 		private class OptResult
 		{
 			public double Stop, Target;
+			public double DayProfit, DayLoss;		// daily limits used in this combination (0 = off)
 			public TestRow Train, Test;
 		}
 
@@ -1986,22 +1992,28 @@ namespace NinjaTrader.NinjaScript.Strategies
 		private OptResult optCurrent;			// the chart test's own SL / TP, simulated with the same settings
 		private bool optHasTest;				// the last run had a test part
 		private int optMinTradesUsed;
-		private int optRankMode;				// 0 weakest PF of both parts, 1 total net, 2 train PF, 3 test net
+		private int optRankMode;				// 0 weakest PF of both parts, 1 total net, 2 train PF, 3 test net, 4 net per $ of drawdown
+		private int optKind;					// what the next run searches: 0 SL / TP grid, 1 daily profit / loss grid
+		private int optRunKind;					// what the last run searched
 		private bool optHideTestLoss = true;	// leave out combinations whose test part lost money
 		private string optRankInfo = "";
 		private readonly object optLock = new object();
-		private static readonly string[] OptRankNames = { "Weakest PF of both parts", "Total net (train + test)", "Train PF only", "Test net" };
+		private static readonly string[] OptRankNames = { "Weakest PF of both parts", "Total net (train + test)", "Train PF only", "Test net", "Net per $ of drawdown" };
+		private static readonly string[] OptKindNames = { "Search: stop / target", "Search: daily profit / loss" };
 		private string optInfo = "Pick a row and press Run.";
 		private int optRow = 2;					// index into TestMasks / TestNames - default BUY+SELL
 		private string optLastFile;
 		private string optRunDesc = "";
 
-		private Border btnOptRow, btnOptRun, btnOptExport, btnOptFolder, btnOptUseAtm, btnOptRank, btnOptHide;
+		private Border btnOptKind, btnOptRow, btnOptRun, btnOptExport, btnOptFolder, btnOptUseAtm, btnOptRank, btnOptHide;
 		private TextBlock txtOptInfo;
 		private StackPanel optList;
 
 		private void BuildOptimizerSection(StackPanel sec)
 		{
+			btnOptKind = MakeBtn("", delegate { optKind = (optKind + 1) % OptKindNames.Length; });
+			sec.Children.Add(btnOptKind);
+
 			btnOptRow = MakeBtn("", delegate { optRow = (optRow + 1) % TestMasks.Length; });
 			sec.Children.Add(btnOptRow);
 
@@ -2030,8 +2042,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 			sec.Children.Add(g);
 
 			TextBlock note = InfoLine("Train = older part of the candles, Test = recent part. 'Weakest PF' ranks a combination by the worse of its two profit factors, "
-				+ "so it favours combinations that work in both parts. The first card is always your chart test's SL / TP for comparison. "
-				+ "'Use' puts a combination in the chart test - to trade it, change the stop / target of your ATM template.");
+				+ "so it favours combinations that work in both parts. The first card is always your current setting for comparison. "
+				+ "Stop / target: 'Use' puts it in the chart test - to trade it, change your ATM template. "
+				+ "Daily profit / loss: searched with the chart test's SL / TP; 'Use' sets the panel's daily limits (live too).");
 			note.FontStyle = FontStyles.Italic;
 			note.Foreground = Frozen(Color.FromRgb(130, 130, 130));
 			sec.Children.Add(note);
@@ -2041,7 +2054,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 		{
 			if (btnOptRow == null)
 				return;
-			SetBtn(btnOptRow, "Optimize: " + TestNames[optRow] + "   (click to change)", Color.FromRgb(45, 45, 60), Colors.White);
+			SetBtn(btnOptKind, OptKindNames[optKind] + "   (click to change)", optKind == 1 ? Color.FromRgb(106, 90, 205) : Color.FromRgb(45, 45, 60), Colors.White);
+			SetBtn(btnOptRow, "Signals: " + TestNames[optRow] + "   (click to change)", Color.FromRgb(45, 45, 60), Colors.White);
 			SetBtn(btnOptRun, optRunning ? "RUNNING..." : "RUN OPTIMIZER", optRunning ? OffBg : Color.FromRgb(20, 140, 160), Colors.White);
 			SetBtn(btnOptExport, "Export CSV", optAll != null && optAll.Count > 0 ? Color.FromRgb(60, 60, 75) : OffBg, Colors.White);
 			SetBtn(btnOptFolder, "Open folder", Color.FromRgb(60, 60, 75), Colors.White);
@@ -2069,7 +2083,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			if (top == null)
 				return;
 			for (int k = 0; k < top.Count; k++)
-				optList.Children.Add(OptCard("#" + (k + 1) + "   SL " + top[k].Stop + "t   TP " + top[k].Target + "t", top[k], k + 1, false));
+				optList.Children.Add(OptCard("#" + (k + 1) + "   " + OptLabel(top[k]), top[k], k + 1, false));
 		}
 
 		/// <summary>Title of the card for the chart test's own SL / TP: its rank, or why it is not ranked.</summary>
@@ -2078,10 +2092,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 			OptResult c = optCurrent;
 			if (c == null)
 				return "";
-			string head = "Yours  SL " + c.Stop + "t  TP " + c.Target + "t";
+			string head = "Yours  " + OptLabel(c);
 			if (optRanked == null)
 				return head;
-			int idx = optRanked.FindIndex(x => x.Stop == c.Stop && x.Target == c.Target);
+			int idx = optRanked.FindIndex(x => x.Stop == c.Stop && x.Target == c.Target && x.DayProfit == c.DayProfit && x.DayLoss == c.DayLoss);
 			if (idx >= 0)
 				return head + "  =  #" + (idx + 1) + " of " + optRanked.Count;
 			if (c.Train.Trades < optMinTradesUsed) return head + "  (not ranked: < " + optMinTradesUsed + " train trades)";
@@ -2090,10 +2104,21 @@ namespace NinjaTrader.NinjaScript.Strategies
 			return head + "  (outside the grid)";
 		}
 
+		/// <summary>"SL 120t  TP 500t" for a stop / target run, "Day +$450 / -$600" for a daily-limit run.</summary>
+		private string OptLabel(OptResult r)
+		{
+			if (optRunKind == 1)
+				return "Day " + (r.DayProfit > 0 ? "+" + Money(r.DayProfit) : "+off") + " / " + (r.DayLoss > 0 ? "-" + Money(r.DayLoss) : "-off");
+			return "SL " + r.Stop + "t  TP " + r.Target + "t";
+		}
+
 		private static double OptKey(OptResult r, int mode, bool hasTest)
 		{
 			switch (mode)
 			{
+				case 4:
+					double dd = Math.Max(r.Train.MaxDD, r.Test.MaxDD);
+					return (r.Train.Net + r.Test.Net) / Math.Max(1.0, dd);
 				case 1: return r.Train.Net + r.Test.Net;
 				case 2: return r.Train.PF;
 				case 3: return hasTest ? r.Test.Net : r.Train.Net;
@@ -2147,16 +2172,26 @@ namespace NinjaTrader.NinjaScript.Strategies
 			st.Children.Add(head);
 
 			st.Children.Add(OptLine("Train", r.Train, Color.FromRgb(210, 210, 210)));
+			if (optRunKind == 1)
+				st.Children.Add(OptDaysLine(r.Train, Color.FromRgb(160, 160, 160)));
 			if (optHasTest)
 			{
 				Color tc = r.Test.Trades == 0 ? Color.FromRgb(150, 150, 150)
 					: (r.Test.Net > 0 && r.Test.PF >= 1.0 ? Color.FromRgb(50, 205, 50) : Color.FromRgb(240, 70, 70));
 				st.Children.Add(OptLine("Test ", r.Test, tc));
+				if (optRunKind == 1)
+					st.Children.Add(OptDaysLine(r.Test, Color.FromRgb(160, 160, 160)));
 			}
 
 			return new Border { Child = st, Background = Frozen(isCurrent ? Color.FromRgb(45, 38, 25) : Color.FromRgb(34, 34, 40)),
 				BorderBrush = Frozen(isCurrent ? Color.FromRgb(140, 110, 50) : Color.FromRgb(70, 70, 85)), BorderThickness = new Thickness(1),
 				CornerRadius = new CornerRadius(3), Padding = new Thickness(5 * ui, 3 * ui, 5 * ui, 3 * ui), Margin = new Thickness(0, 2 * ui, 0, 2 * ui) };
+		}
+
+		private TextBlock OptDaysLine(TestRow t, Color fg)
+		{
+			string text = "      stopped: " + t.ProfitDays + " target / " + t.LossDays + " loss of " + t.Days + " days";
+			return new TextBlock { Text = text, FontSize = 10 * ui, FontFamily = new FontFamily("Consolas"), Foreground = Frozen(fg) };
 		}
 
 		private TextBlock OptLine(string label, TestRow t, Color fg)
@@ -2191,11 +2226,32 @@ namespace NinjaTrader.NinjaScript.Strategies
 			int conf = confCount, trail = trailMode;
 			double qty = simQty > 0 ? simQty : TestQuantity;
 
-			List<int> stops = Range(OptStopMin, OptStopMax, OptStopStep);
-			List<int> targets = Range(OptTargetMin, OptTargetMax, OptTargetStep);
-			if (stops.Count * targets.Count > 20000)
+			double curStop = simStopTicks > 0 ? simStopTicks : TestStopTicks;
+			double curTarget = simTargetTicks > 0 ? simTargetTicks : TestTargetTicks;
+			double curProfit = MaxProfit, curLoss = MaxLoss;
+			int kind = optKind;
+
+			// Stop / target search: the grid of 11. Optimizer with today's daily limits.
+			// Daily-limit search: the chart test's SL / TP with every daily profit x daily loss of the grid (0 = off).
+			List<double> stops, targets, profits, losses;
+			if (kind == 1)
 			{
-				optInfo = "Grid too big (" + stops.Count * targets.Count + " combinations) - raise the steps.";
+				stops = new List<double> { curStop };
+				targets = new List<double> { curTarget };
+				profits = Range(0, OptDayProfitMax, OptDayProfitStep).Select(v => (double)v).ToList();
+				losses = Range(0, OptDayLossMax, OptDayLossStep).Select(v => (double)v).ToList();
+			}
+			else
+			{
+				stops = Range(OptStopMin, OptStopMax, OptStopStep).Select(v => (double)v).ToList();
+				targets = Range(OptTargetMin, OptTargetMax, OptTargetStep).Select(v => (double)v).ToList();
+				profits = new List<double> { curProfit };
+				losses = new List<double> { curLoss };
+			}
+			int combos = stops.Count * targets.Count * profits.Count * losses.Count;
+			if (combos > 20000)
+			{
+				optInfo = "Grid too big (" + combos + " combinations) - raise the steps.";
 				return;
 			}
 
@@ -2204,12 +2260,11 @@ namespace NinjaTrader.NinjaScript.Strategies
 			optRunDesc = rowName + " | EMA " + (useEma ? "on" : "off") + " | MACD " + (useMacd ? "on" : "off") + " | TIME " + (useTime ? StartTime + "-" + EndTime : "off")
 				+ " | Conf " + conf + " | Trail " + TrailLabel(trail) + " | Qty " + qty
 				+ " | Daily profit " + (MaxProfit > 0 ? MaxProfit.ToString("0", CultureInfo.InvariantCulture) : "off") + " | Daily loss " + (MaxLoss > 0 ? MaxLoss.ToString("0", CultureInfo.InvariantCulture) : "off");
-			double dayProfit = MaxProfit, dayLoss = MaxLoss;
-			double curStop = simStopTicks > 0 ? simStopTicks : TestStopTicks;
-			double curTarget = simTargetTicks > 0 ? simTargetTicks : TestTargetTicks;
+			if (kind == 1)
+				optRunDesc += " | Searched daily limits with SL " + curStop + " / TP " + curTarget;
 
 			optRunning = true;
-			optInfo = "Running " + stops.Count * targets.Count + " combinations on " + rowName + "...";
+			optInfo = "Running " + combos + " combinations on " + rowName + "...";
 			int minTrades = OptMinTrades;
 
 			System.Threading.Tasks.Task.Factory.StartNew(delegate
@@ -2218,25 +2273,28 @@ namespace NinjaTrader.NinjaScript.Strategies
 				try
 				{
 					List<OptResult> all = new List<OptResult>();
-					foreach (int sTicks in stops)
-						foreach (int tTicks in targets)
-						{
-							OptResult r = new OptResult { Stop = sTicks, Target = tTicks };
-							r.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty, dayProfit, dayLoss);
-							r.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty, dayProfit, dayLoss) : new TestRow();
-							all.Add(r);
-						}
+					foreach (double sTicks in stops)
+						foreach (double tTicks in targets)
+							foreach (double dp in profits)
+								foreach (double dl in losses)
+								{
+									OptResult r = new OptResult { Stop = sTicks, Target = tTicks, DayProfit = dp, DayLoss = dl };
+									r.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty, dp, dl);
+									r.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty, dp, dl) : new TestRow();
+									all.Add(r);
+								}
 
-					OptResult cur = all.FirstOrDefault(x => x.Stop == curStop && x.Target == curTarget);
+					OptResult cur = all.FirstOrDefault(x => x.Stop == curStop && x.Target == curTarget && x.DayProfit == curProfit && x.DayLoss == curLoss);
 					if (cur == null)
 					{
-						cur = new OptResult { Stop = curStop, Target = curTarget };
-						cur.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, curStop, curTarget, qty, dayProfit, dayLoss);
-						cur.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, curStop, curTarget, qty, dayProfit, dayLoss) : new TestRow();
+						cur = new OptResult { Stop = curStop, Target = curTarget, DayProfit = curProfit, DayLoss = curLoss };
+						cur.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, curStop, curTarget, qty, curProfit, curLoss);
+						cur.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, curStop, curTarget, qty, curProfit, curLoss) : new TestRow();
 					}
 
 					lock (optLock)
 					{
+						optRunKind = kind;
 						optAll = all;
 						optCurrent = cur;
 						optHasTest = split < n;
@@ -2271,6 +2329,14 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 		private void UseOptResult(OptResult r, int rank)
 		{
+			if (optRunKind == 1)
+			{
+				MaxProfit = r.DayProfit;
+				MaxLoss = r.DayLoss;
+				StepLimit(true, 0);		// re-checks a halt, sets the status line and re-runs the chart test
+				SetStatus("Daily limits from optimizer #" + rank + ": profit " + (MaxProfit > 0 ? Money(MaxProfit) : "off") + " / loss " + (MaxLoss > 0 ? Money(MaxLoss) : "off") + " - live too");
+				return;
+			}
 			simStopTicks	= r.Stop;
 			simTargetTicks	= r.Target;
 			if (simQty <= 0) simQty = TestQuantity;
@@ -2307,12 +2373,13 @@ namespace NinjaTrader.NinjaScript.Strategies
 				string dir = ExportFolder();
 				Directory.CreateDirectory(dir);
 				string inst = Instrument.FullName.Replace(" ", "_").Replace("/", "-");
-				string file = Path.Combine(dir, "PAAF_optimizer_" + inst + "_" + TestNames[optRow].Replace("+", "") + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".csv");
+				string file = Path.Combine(dir, "PAAF_optimizer_" + inst + "_" + TestNames[optRow].Replace("+", "") + (optRunKind == 1 ? "_DAILY" : "") + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".csv");
 
 				CultureInfo ci = CultureInfo.InvariantCulture;
 				System.Text.StringBuilder sb = new System.Text.StringBuilder();
 				sb.AppendLine("# PAAF optimizer;" + Instrument.FullName + ";" + BarsPeriod + ";" + optRunDesc.Replace(";", ","));
-				sb.AppendLine("rank;stop_ticks;target_ticks;train_trades;train_win_pct;train_net;train_pf;train_max_dd;test_trades;test_win_pct;test_net;test_pf;test_max_dd");
+				sb.AppendLine("rank;stop_ticks;target_ticks;train_trades;train_win_pct;train_net;train_pf;train_max_dd;test_trades;test_win_pct;test_net;test_pf;test_max_dd;"
+					+ "daily_profit;daily_loss;train_days;train_days_target;train_days_loss;test_days;test_days_target;test_days_loss");
 
 				List<OptResult> ranked;
 				lock (optLock)
@@ -2326,7 +2393,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 						rank > 0 ? rank.ToString(ci) : "",
 						r.Stop.ToString(ci), r.Target.ToString(ci),
 						r.Train.Trades.ToString(ci), WinPct(r.Train), r.Train.Net.ToString("0.00", ci), r.Train.PF.ToString("0.00", ci), r.Train.MaxDD.ToString("0.00", ci),
-						r.Test.Trades.ToString(ci), WinPct(r.Test), r.Test.Net.ToString("0.00", ci), r.Test.PF.ToString("0.00", ci), r.Test.MaxDD.ToString("0.00", ci) }));
+						r.Test.Trades.ToString(ci), WinPct(r.Test), r.Test.Net.ToString("0.00", ci), r.Test.PF.ToString("0.00", ci), r.Test.MaxDD.ToString("0.00", ci),
+						r.DayProfit.ToString("0", ci), r.DayLoss.ToString("0", ci),
+						r.Train.Days.ToString(ci), r.Train.ProfitDays.ToString(ci), r.Train.LossDays.ToString(ci),
+						r.Test.Days.ToString(ci), r.Test.ProfitDays.ToString(ci), r.Test.LossDays.ToString(ci) }));
 				}
 				File.WriteAllText(file, sb.ToString());
 				optLastFile = file;
@@ -2536,6 +2606,22 @@ namespace NinjaTrader.NinjaScript.Strategies
 		[Range(10, 100)]
 		[Display(Name = "Train part (% of bars)", Order = 8, GroupName = "11. Optimizer", Description = "The best stop / target are picked on the first X% of the bars, then checked on the rest (which the optimizer never saw). 100 = no check.")]
 		public int OptTrainPercent { get; set; }
+
+		[Range(50, 100000)]
+		[Display(Name = "Daily profit search up to ($)", Order = 9, GroupName = "11. Optimizer", Description = "'Search: daily profit / loss' tries daily profit targets from 0 (off) up to this value.")]
+		public int OptDayProfitMax { get; set; }
+
+		[Range(10, 10000)]
+		[Display(Name = "Daily profit step ($)", Order = 10, GroupName = "11. Optimizer")]
+		public int OptDayProfitStep { get; set; }
+
+		[Range(50, 100000)]
+		[Display(Name = "Daily loss search up to ($)", Order = 11, GroupName = "11. Optimizer", Description = "'Search: daily profit / loss' tries daily loss limits from 0 (off) up to this value.")]
+		public int OptDayLossMax { get; set; }
+
+		[Range(10, 10000)]
+		[Display(Name = "Daily loss step ($)", Order = 12, GroupName = "11. Optimizer")]
+		public int OptDayLossStep { get; set; }
 
 		#endregion
 

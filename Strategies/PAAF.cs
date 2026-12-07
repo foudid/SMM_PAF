@@ -16,6 +16,7 @@
 //                07-Dec-2026  1.2  Time window start / end adjustable from the panel.
 //                07-Dec-2026  1.3  Optimizer: stop x target grid with train / test split, best 5, CSV export.
 //                07-Dec-2026  1.4  Daily profit / loss adjustable in the panel and applied in the chart test + optimizer.
+//                07-Dec-2026  1.5  Optimizer: ranking choice (default weakest PF of train / test), hide test losers, card for your own SL / TP.
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -76,7 +77,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 	public class PAAF : Strategy
 	{
-		public const string Version = "1.4";
+		public const string Version = "1.5";
 
 		#region Signal constants
 
@@ -1980,13 +1981,22 @@ namespace NinjaTrader.NinjaScript.Strategies
 		private volatile int optVersion;
 		private int shownOptVersion = -1;
 		private List<OptResult> optAll;			// every combination of the last run
-		private List<OptResult> optTop;			// best 5 (ranked on the train part)
+		private List<OptResult> optTop;			// best 5 under the current ranking
+		private List<OptResult> optRanked;		// every eligible combination, in ranking order
+		private OptResult optCurrent;			// the chart test's own SL / TP, simulated with the same settings
+		private bool optHasTest;				// the last run had a test part
+		private int optMinTradesUsed;
+		private int optRankMode;				// 0 weakest PF of both parts, 1 total net, 2 train PF, 3 test net
+		private bool optHideTestLoss = true;	// leave out combinations whose test part lost money
+		private string optRankInfo = "";
+		private readonly object optLock = new object();
+		private static readonly string[] OptRankNames = { "Weakest PF of both parts", "Total net (train + test)", "Train PF only", "Test net" };
 		private string optInfo = "Pick a row and press Run.";
 		private int optRow = 2;					// index into TestMasks / TestNames - default BUY+SELL
 		private string optLastFile;
 		private string optRunDesc = "";
 
-		private Border btnOptRow, btnOptRun, btnOptExport, btnOptFolder, btnOptUseAtm;
+		private Border btnOptRow, btnOptRun, btnOptExport, btnOptFolder, btnOptUseAtm, btnOptRank, btnOptHide;
 		private TextBlock txtOptInfo;
 		private StackPanel optList;
 
@@ -1997,6 +2007,13 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 			btnOptRun = MakeBtn("RUN OPTIMIZER", delegate { StartOptimizer(); });
 			sec.Children.Add(btnOptRun);
+
+			Grid rg = Columns(2);
+			btnOptRank = MakeBtn("", delegate { optRankMode = (optRankMode + 1) % OptRankNames.Length; RankOptimizer(); });
+			btnOptHide = MakeBtn("", delegate { optHideTestLoss = !optHideTestLoss; RankOptimizer(); });
+			Grid.SetColumn(btnOptRank, 0); Grid.SetColumn(btnOptHide, 1);
+			rg.Children.Add(btnOptRank); rg.Children.Add(btnOptHide);
+			sec.Children.Add(rg);
 
 			txtOptInfo = InfoLine("");
 			sec.Children.Add(txtOptInfo);
@@ -2012,8 +2029,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 			g.Children.Add(btnOptExport); g.Children.Add(btnOptFolder); g.Children.Add(btnOptUseAtm);
 			sec.Children.Add(g);
 
-			TextBlock note = InfoLine("Ranked by profit factor on the first part of the bars (train), then checked on the rest (test) it never saw. "
-				+ "Trust a combination only if the test part holds up. 'Use' puts it in the chart test - to trade it, change the stop / target of your ATM template.");
+			TextBlock note = InfoLine("Train = older part of the candles, Test = recent part. 'Weakest PF' ranks a combination by the worse of its two profit factors, "
+				+ "so it favours combinations that work in both parts. The first card is always your chart test's SL / TP for comparison. "
+				+ "'Use' puts a combination in the chart test - to trade it, change the stop / target of your ATM template.");
 			note.FontStyle = FontStyles.Italic;
 			note.Foreground = Frozen(Color.FromRgb(130, 130, 130));
 			sec.Children.Add(note);
@@ -2028,47 +2046,116 @@ namespace NinjaTrader.NinjaScript.Strategies
 			SetBtn(btnOptExport, "Export CSV", optAll != null && optAll.Count > 0 ? Color.FromRgb(60, 60, 75) : OffBg, Colors.White);
 			SetBtn(btnOptFolder, "Open folder", Color.FromRgb(60, 60, 75), Colors.White);
 			SetBtn(btnOptUseAtm, "Use ATM", simSource.StartsWith("Optimizer") ? Color.FromRgb(106, 90, 205) : Color.FromRgb(60, 60, 75), Colors.White);
-			txtOptInfo.Text = optInfo;
+			SetBtn(btnOptRank, "Rank: " + OptRankNames[optRankMode], Color.FromRgb(45, 45, 60), Colors.White);
+			SetBtn(btnOptHide, optHideTestLoss ? "Hide test losers: ON" : "Hide test losers: OFF", optHideTestLoss ? Color.FromRgb(20, 140, 160) : OffBg, Colors.White);
+			txtOptInfo.Text = optInfo + (string.IsNullOrEmpty(optRankInfo) ? "" : "\n" + optRankInfo);
 
 			if (shownOptVersion == optVersion)
 				return;
 			shownOptVersion = optVersion;
 			optList.Children.Clear();
 
-			List<OptResult> top = optTop;
+			OptResult cur;
+			List<OptResult> top;
+			string curTitle;
+			lock (optLock)
+			{
+				cur = optCurrent;
+				top = optTop;
+				curTitle = OptCurrentTitle();
+			}
+			if (cur != null)
+				optList.Children.Add(OptCard(curTitle, cur, 0, true));
 			if (top == null)
 				return;
 			for (int k = 0; k < top.Count; k++)
-				optList.Children.Add(OptCard(k + 1, top[k]));
+				optList.Children.Add(OptCard("#" + (k + 1) + "   SL " + top[k].Stop + "t   TP " + top[k].Target + "t", top[k], k + 1, false));
 		}
 
-		private Border OptCard(int rank, OptResult r)
+		/// <summary>Title of the card for the chart test's own SL / TP: its rank, or why it is not ranked.</summary>
+		private string OptCurrentTitle()
+		{
+			OptResult c = optCurrent;
+			if (c == null)
+				return "";
+			string head = "Yours  SL " + c.Stop + "t  TP " + c.Target + "t";
+			if (optRanked == null)
+				return head;
+			int idx = optRanked.FindIndex(x => x.Stop == c.Stop && x.Target == c.Target);
+			if (idx >= 0)
+				return head + "  =  #" + (idx + 1) + " of " + optRanked.Count;
+			if (c.Train.Trades < optMinTradesUsed) return head + "  (not ranked: < " + optMinTradesUsed + " train trades)";
+			if (c.Train.Net <= 0) return head + "  (not ranked: train part lost)";
+			if (optHideTestLoss && optHasTest && c.Test.Net <= 0) return head + "  (not ranked: test part lost)";
+			return head + "  (outside the grid)";
+		}
+
+		private static double OptKey(OptResult r, int mode, bool hasTest)
+		{
+			switch (mode)
+			{
+				case 1: return r.Train.Net + r.Test.Net;
+				case 2: return r.Train.PF;
+				case 3: return hasTest ? r.Test.Net : r.Train.Net;
+				default: return hasTest ? Math.Min(r.Train.PF, r.Test.PF) : r.Train.PF;
+			}
+		}
+
+		/// <summary>Ranks the last run's combinations with the current ranking and filter. No need to run again.</summary>
+		private void RankOptimizer()
+		{
+			lock (optLock)
+			{
+				List<OptResult> all = optAll;
+				if (all == null)
+					return;
+				int mode = optRankMode;
+				bool hasTest = optHasTest;
+				bool hide = optHideTestLoss && hasTest;
+				int minTrades = optMinTradesUsed;
+
+				optRanked = all.Where(x => x.Train.Trades >= minTrades && x.Train.Net > 0 && (!hide || x.Test.Net > 0))
+					.OrderByDescending(x => OptKey(x, mode, hasTest))
+					.ThenByDescending(x => x.Train.Net + x.Test.Net)
+					.ToList();
+				optTop = optRanked.Take(5).ToList();
+				optRankInfo = "Ranked by " + OptRankNames[mode].ToLower() + ": " + optRanked.Count + " of " + all.Count + " combinations qualify"
+					+ (optRanked.Count == 0 ? " - lower 'Min trades', turn off 'Hide test losers' or widen the grid." : ".");
+			}
+			optVersion++;
+		}
+
+		private Border OptCard(string titleText, OptResult r, int rank, bool isCurrent)
 		{
 			StackPanel st = new StackPanel();
 
 			Grid head = new Grid();
 			head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 			head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-			TextBlock title = new TextBlock { Text = "#" + rank + "   SL " + r.Stop + "t   TP " + r.Target + "t", FontSize = 12 * ui, FontWeight = FontWeights.Bold,
-				Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
+			TextBlock title = new TextBlock { Text = titleText, FontSize = (isCurrent ? 11 : 12) * ui, FontWeight = FontWeights.Bold, TextWrapping = TextWrapping.Wrap,
+				Foreground = isCurrent ? Frozen(Color.FromRgb(255, 200, 100)) : Brushes.White, VerticalAlignment = VerticalAlignment.Center };
 			head.Children.Add(title);
-			OptResult chosen = r;
-			Border use = MakeBtn("Use", delegate { UseOptResult(chosen, rank); });
-			use.Padding = new Thickness(8 * ui, 2 * ui, 8 * ui, 2 * ui);
-			SetBtn(use, "Use", Color.FromRgb(20, 140, 160), Colors.White);
-			Grid.SetColumn(use, 1);
-			head.Children.Add(use);
+			if (!isCurrent)
+			{
+				OptResult chosen = r;
+				Border use = MakeBtn("Use", delegate { UseOptResult(chosen, rank); });
+				use.Padding = new Thickness(8 * ui, 2 * ui, 8 * ui, 2 * ui);
+				SetBtn(use, "Use", Color.FromRgb(20, 140, 160), Colors.White);
+				Grid.SetColumn(use, 1);
+				head.Children.Add(use);
+			}
 			st.Children.Add(head);
 
 			st.Children.Add(OptLine("Train", r.Train, Color.FromRgb(210, 210, 210)));
-			if (OptTrainPercent < 100)
+			if (optHasTest)
 			{
 				Color tc = r.Test.Trades == 0 ? Color.FromRgb(150, 150, 150)
 					: (r.Test.Net > 0 && r.Test.PF >= 1.0 ? Color.FromRgb(50, 205, 50) : Color.FromRgb(240, 70, 70));
 				st.Children.Add(OptLine("Test ", r.Test, tc));
 			}
 
-			return new Border { Child = st, Background = Frozen(Color.FromRgb(34, 34, 40)), BorderBrush = Frozen(Color.FromRgb(70, 70, 85)), BorderThickness = new Thickness(1),
+			return new Border { Child = st, Background = Frozen(isCurrent ? Color.FromRgb(45, 38, 25) : Color.FromRgb(34, 34, 40)),
+				BorderBrush = Frozen(isCurrent ? Color.FromRgb(140, 110, 50) : Color.FromRgb(70, 70, 85)), BorderThickness = new Thickness(1),
 				CornerRadius = new CornerRadius(3), Padding = new Thickness(5 * ui, 3 * ui, 5 * ui, 3 * ui), Margin = new Thickness(0, 2 * ui, 0, 2 * ui) };
 		}
 
@@ -2118,6 +2205,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 				+ " | Conf " + conf + " | Trail " + TrailLabel(trail) + " | Qty " + qty
 				+ " | Daily profit " + (MaxProfit > 0 ? MaxProfit.ToString("0", CultureInfo.InvariantCulture) : "off") + " | Daily loss " + (MaxLoss > 0 ? MaxLoss.ToString("0", CultureInfo.InvariantCulture) : "off");
 			double dayProfit = MaxProfit, dayLoss = MaxLoss;
+			double curStop = simStopTicks > 0 ? simStopTicks : TestStopTicks;
+			double curTarget = simTargetTicks > 0 ? simTargetTicks : TestTargetTicks;
 
 			optRunning = true;
 			optInfo = "Running " + stops.Count * targets.Count + " combinations on " + rowName + "...";
@@ -2138,15 +2227,26 @@ namespace NinjaTrader.NinjaScript.Strategies
 							all.Add(r);
 						}
 
-					List<OptResult> ranked = all.Where(x => x.Train.Trades >= minTrades && x.Train.Net > 0)
-						.OrderByDescending(x => x.Train.PF).ThenByDescending(x => x.Train.Net).Take(5).ToList();
+					OptResult cur = all.FirstOrDefault(x => x.Stop == curStop && x.Target == curTarget);
+					if (cur == null)
+					{
+						cur = new OptResult { Stop = curStop, Target = curTarget };
+						cur.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, curStop, curTarget, qty, dayProfit, dayLoss);
+						cur.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, curStop, curTarget, qty, dayProfit, dayLoss) : new TestRow();
+					}
 
-					optAll = all;
-					optTop = ranked;
+					lock (optLock)
+					{
+						optAll = all;
+						optCurrent = cur;
+						optHasTest = split < n;
+						optMinTradesUsed = minTrades;
+					}
+					RankOptimizer();
+
 					string period = from.ToString("dd.MM HH:mm") + (split < n ? "  |  test from " + cut.ToString("dd.MM HH:mm") : "  |  no test part");
 					optInfo = all.Count + " combinations in " + (int)(DateTime.Now - t0).TotalMilliseconds + " ms  -  " + rowName
-						+ "\nTrain " + trainPct + "% from " + period
-						+ (ranked.Count == 0 ? "\nNo profitable combination with >= " + minTrades + " train trades. Lower 'Min trades' or widen the grid." : "");
+						+ "\nTrain " + trainPct + "% from " + period;
 				}
 				catch (Exception ex)
 				{
@@ -2214,10 +2314,14 @@ namespace NinjaTrader.NinjaScript.Strategies
 				sb.AppendLine("# PAAF optimizer;" + Instrument.FullName + ";" + BarsPeriod + ";" + optRunDesc.Replace(";", ","));
 				sb.AppendLine("rank;stop_ticks;target_ticks;train_trades;train_win_pct;train_net;train_pf;train_max_dd;test_trades;test_win_pct;test_net;test_pf;test_max_dd");
 
-				List<OptResult> top = optTop ?? new List<OptResult>();
-				foreach (OptResult r in all.OrderByDescending(x => x.Train.Trades >= OptMinTrades ? 1 : 0).ThenByDescending(x => x.Train.PF).ThenByDescending(x => x.Train.Net))
+				List<OptResult> ranked;
+				lock (optLock)
+					ranked = optRanked != null ? new List<OptResult>(optRanked) : new List<OptResult>();
+				sb.Insert(0, "# ranking;" + OptRankNames[optRankMode] + (optHideTestLoss ? " (test losers hidden)" : "") + "\n");
+				List<OptResult> ordered = ranked.Concat(all.Where(x => !ranked.Contains(x)).OrderByDescending(x => x.Train.Net + x.Test.Net)).ToList();
+				foreach (OptResult r in ordered)
 				{
-					int rank = top.IndexOf(r) + 1;
+					int rank = ranked.IndexOf(r) + 1;
 					sb.AppendLine(string.Join(";", new string[] {
 						rank > 0 ? rank.ToString(ci) : "",
 						r.Stop.ToString(ci), r.Target.ToString(ci),

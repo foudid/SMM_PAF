@@ -51,7 +51,10 @@ Every pattern is drawn on the chart. Patterns blocked by a filter are drawn **fa
   It is an approximation: entries at candle close; if stop and target are both inside one candle the stop counts; the ATM's own auto-breakeven / auto-trail are not simulated.
 - **Optimizer** – finds the best stop / target for one chart-test row (default BUY+SELL; click the row button to change).
   - Tests every stop × target in the grid of *11. Optimizer* (default stop 20-200 step 10, target 20-600 step 20 = 570 combinations) with your current filters, confirmation candles, trail and quantity.
-  - **Train / test split**: the best combinations are picked on the first 70% of the bars, then shown on the last 30% the optimizer never saw. Ranked by profit factor, only combinations with at least 30 train trades and a profit. A combination whose *Test* line is red did not hold up – treat it as luck.
+  - **Train / test split**: the best combinations are picked on the first 70% of the bars, then shown on the last 30% the optimizer never saw. Only combinations with at least 30 train trades and a profit are ranked. A combination whose *Test* line is red did not hold up – treat it as luck.
+  - **Rank** button: *Weakest PF of both parts* (default – the worse of the train and test profit factor, so a combination must work in both), *Total net*, *Train PF only* or *Test net*. Changing it re-ranks instantly, no new run.
+  - **Hide test losers** (default ON): combinations whose test part lost money are not ranked.
+  - The first card (orange) is always **your current chart-test SL / TP**, with its rank (e.g. "#12 of 210") or why it is not ranked.
   - **Best 5** are listed with trades, win %, profit factor, net and max drawdown for Train and Test. **Use** puts that stop / target into the chart test (your ATM is not changed – edit the ATM template to trade it); **Use ATM** goes back to the ATM values.
   - **Export CSV** writes every combination to `Documents\NinjaTrader 8\PAAF\` (separator `;`); **Open folder** opens it. Bring the file to Claude to discuss the results.
 - **Status** – last action, skipped signals and why.

@@ -21,6 +21,7 @@
 //                07-Dec-2026  1.7  Chart test: daily limits also close the open trade at the limit price, as live does.
 //                11-Dec-2026  1.8  REVERSE switch: an opposite signal closes the open trade and takes the new one
 //                                  (live, chart test and optimizer). Off = the opposite signal is skipped, as before.
+//                11-Dec-2026  1.9  Chart test / optimizer: C-L+C-S row (Continue Long + Continue Short together).
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -95,10 +96,11 @@ namespace NinjaTrader.NinjaScript.Strategies
 		private static bool IsLongSig(int t) { return t == SIG_BUY || t == SIG_CLONG; }
 
 		// Chart test rows: pattern bit masks (1 = BUY, 2 = SELL, 4 = C-LONG, 8 = C-SHORT).
-		// BUY+SELL and ALL trade their patterns together, one trade at a time.
-		private static readonly int[] TestMasks		= { 1, 2, 3, 4, 8, 15 };
-		private static readonly string[] TestNames	= { "BUY", "SELL", "BUY+SELL", "C-LONG", "C-SHORT", "ALL" };
-		private static readonly int[] TestSig		= { SIG_BUY, SIG_SELL, -1, SIG_CLONG, SIG_CSHORT, -1 };
+		// BUY+SELL, C-L+C-S and ALL trade their patterns together, one trade at a time.
+		private static readonly int[] TestMasks		= { 1, 2, 3, 4, 8, 12, 15 };
+		private static readonly string[] TestNames	= { "BUY", "SELL", "BUY+SELL", "C-LONG", "C-SHORT", "C-L+C-S", "ALL" };
+		private static readonly int[] TestSig		= { SIG_BUY, SIG_SELL, -1, SIG_CLONG, SIG_CSHORT, -1, -1 };
+		private const int ROW_ALL					= 6;
 
 		#endregion
 
@@ -1990,8 +1992,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 			}
 
 			testGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-			TextBlock pfLine = new TextBlock { Text = "BUY+SELL = Buy Long and Sell Short only, ALL = all 4 patterns; one trade at a time.\nProfit factor  BUY+SELL: "
-					+ ProfitFactor(rows[2]) + "   ALL: " + ProfitFactor(rows[5])
+			TextBlock pfLine = new TextBlock { Text = "BUY+SELL = Buy Long + Sell Short, C-L+C-S = Continue Long + Continue Short, ALL = all 4 patterns; one trade at a time.\nProfit factor  BUY+SELL: "
+					+ ProfitFactor(rows[2]) + "   C-L+C-S: " + ProfitFactor(rows[5]) + "   ALL: " + ProfitFactor(rows[ROW_ALL])
 					+ ((MaxProfit > 0 || MaxLoss > 0) ? "\nDays stopped (BUY+SELL): " + rows[2].ProfitDays + " at the profit target, " + rows[2].LossDays + " at the loss limit, of " + rows[2].Days + " sessions." : ""),
 				FontSize = 10.5 * ui, Foreground = Frozen(Color.FromRgb(170, 170, 170)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3 * ui, 0, 0) };
 			Grid.SetRow(pfLine, rows.Length + 1);
@@ -2533,7 +2535,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 				string dir = ExportFolder();
 				Directory.CreateDirectory(dir);
 				string inst = Instrument.FullName.Replace(" ", "_").Replace("/", "-");
-				string file = Path.Combine(dir, "PAAF_optimizer_" + inst + "_" + TestNames[optRow].Replace("+", "") + (optRunKind == 1 ? "_DAILY" : "") + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".csv");
+				string file = Path.Combine(dir, "PAAF_optimizer_" + inst + "_" + TestNames[optRow].Replace("C-L+C-S", "CLONG_CSHORT").Replace("+", "") + (optRunKind == 1 ? "_DAILY" : "") + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".csv");
 
 				CultureInfo ci = CultureInfo.InvariantCulture;
 				System.Text.StringBuilder sb = new System.Text.StringBuilder();

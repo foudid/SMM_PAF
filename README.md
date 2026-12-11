@@ -59,6 +59,11 @@ Every pattern is drawn on the chart. Patterns blocked by a filter are drawn **fa
   - The first card (orange) is always **your current chart-test SL / TP**, with its rank (e.g. "#12 of 210") or why it is not ranked.
   - **Best 5** are listed with trades, win %, profit factor, net and max drawdown for Train and Test. **Use** puts that stop / target into the chart test (your ATM is not changed – edit the ATM template to trade it); **Use ATM** goes back to the ATM values.
   - **Export CSV** writes every combination to `Documents\NinjaTrader 8\PAAF\` (separator `;`); **Open folder** opens it. Bring the file to Claude to discuss the results.
+- **Trades (one ATM, every trade)** – a separate section; the optimizer is not changed.
+  - **ATM** button: *chart test SL / TP* (default: the ATM picked in the panel, or a card you pressed **Use** on) or any saved ATM template (click to go through them; stop / target must be in ticks).
+  - **Signals** button: which row (BUY, SELL, BUY+SELL, C-LONG, C-SHORT, C-L+C-S, ALL).
+  - **SHOW TRADES** runs the chart-test simulation over all loaded candles with your filters, confirmation, trail, reverse and daily limits, and lists the newest 60 trades: entry time, side + pattern, exit reason (*Target*, *Stop*, *Trail*, *Reverse*, *Daily profit*, *Daily loss*), P&L and running total. Above the list: trades, win %, net, profit factor, max drawdown, longest losing streak and how the trades ended.
+  - **Export CSV** writes every trade to `Documents\NinjaTrader 8\PAAF\PAAF_trades_<instrument>_<row>_<ATM>_<time>.csv` (entry / exit time and price, side, pattern, reason, ticks, P&L, running total, candles held).
 - **Status** – last action, skipped signals and why.
 
 ## Rules worth knowing

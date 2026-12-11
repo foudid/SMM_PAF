@@ -22,6 +22,8 @@
 //                11-Dec-2026  1.8  REVERSE switch: an opposite signal closes the open trade and takes the new one
 //                                  (live, chart test and optimizer). Off = the opposite signal is skipped, as before.
 //                11-Dec-2026  1.9  Chart test / optimizer: C-L+C-S row (Continue Long + Continue Short together).
+//                11-Dec-2026  2.0  TRADES section: every simulated trade of one ATM (or the chart test's SL / TP) and one
+//                                  signal row, with exit reason, running total, losing streak; CSV export. Optimizer unchanged.
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -82,7 +84,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 	public class PAAF : Strategy
 	{
-		public const string Version = "1.7";
+		public const string Version = "2.0";
 
 		#region Signal constants
 
@@ -119,6 +121,16 @@ namespace NinjaTrader.NinjaScript.Strategies
 			public bool[] Pat = new bool[4];
 			public int Entered = -1;			// pattern the strategy entered on this bar (live)
 			public bool SessionStart;			// first candle of a trading session (daily limits reset here)
+		}
+
+		/// <summary>One simulated trade, for the TRADES section.</summary>
+		private class SimTrade
+		{
+			public DateTime EntryTime, ExitTime;
+			public int Type, Bars;
+			public bool Long;
+			public double Entry, Exit, Pnl;
+			public string Reason;
 		}
 
 		private class Pending
@@ -978,7 +990,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 		/// dayProfit / dayLoss (0 = off): once the session's closed trades reach +dayProfit or -dayLoss, no new trade until the next session.
 		/// rev: an opposite signal closes the open trade at that candle's close and opens the new one there.</summary>
 		private TestRow Simulate(List<BarRec> list, int start, int end, int mask, bool useEma, bool useMacd, bool useTime,
-			int conf, int trail, bool rev, double stopTicks, double targetTicks, double qty, double dayProfit, double dayLoss)
+			int conf, int trail, bool rev, double stopTicks, double targetTicks, double qty, double dayProfit, double dayLoss,
+			List<SimTrade> log = null)
 		{
 			double equity = 0, peak = 0;
 			double dayPnl = 0;
@@ -988,7 +1001,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 			double pv		= Instrument.MasterInstrument.PointValue;
 			bool inPos		= false, isLong = false;
 			double entry	= 0, stop = 0, target = 0;
-			int entryBar	= -1;
+			int entryBar	= -1, entryType = -1;
+			double initStop	= 0;
 			List<Pending> pend = new List<Pending>();
 
 			for (int i = Math.Max(0, start); i < Math.Min(end, list.Count); i++)
@@ -1048,6 +1062,13 @@ namespace NinjaTrader.NinjaScript.Strategies
 						double pnl = (exit - entry) * (isLong ? 1 : -1) * pv * qty;
 						BookTrade(row, pnl, ref equity, ref peak, ref dayPnl, ref dayStopped, dayProfit, dayLoss);
 						inPos = false;
+						if (log != null)
+						{
+							string why = exit == effStop
+								? (effStop != stop ? "Daily loss" : (stop != initStop ? "Trail" : "Stop"))
+								: (targetTicks > 0 && effTarget == target ? "Target" : "Daily profit");
+							LogTrade(log, list, entryBar, i, entryType, isLong, entry, exit, pnl, why);
+						}
 					}
 					else if (trail != 0)
 					{
@@ -1082,8 +1103,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 						bool sigLong = IsLongSig(p.Type);
 						if (inPos && rev && sigLong != isLong && entryBar != i)
 						{
-							BookTrade(row, (r.C - entry) * (isLong ? 1 : -1) * pv * qty, ref equity, ref peak, ref dayPnl, ref dayStopped, dayProfit, dayLoss);
+							double rpnl = (r.C - entry) * (isLong ? 1 : -1) * pv * qty;
+							BookTrade(row, rpnl, ref equity, ref peak, ref dayPnl, ref dayStopped, dayProfit, dayLoss);
 							inPos = false;
+							LogTrade(log, list, entryBar, i, entryType, isLong, entry, r.C, rpnl, "Reverse");
 						}
 						if (!inPos && !dayStopped)
 						{
@@ -1091,7 +1114,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 							isLong	= sigLong;
 							entry	= r.C;
 							entryBar = i;
+							entryType = p.Type;
 							stop	= entry + (isLong ? -stopTicks : stopTicks) * tick;
+							initStop = stop;
 							target	= entry + (isLong ? targetTicks : -targetTicks) * tick;
 						}
 					}
@@ -1112,8 +1137,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 						bool sigLong = IsLongSig(t);
 						if (inPos && rev && sigLong != isLong && entryBar != i)
 						{
-							BookTrade(row, (r.C - entry) * (isLong ? 1 : -1) * pv * qty, ref equity, ref peak, ref dayPnl, ref dayStopped, dayProfit, dayLoss);
+							double rpnl = (r.C - entry) * (isLong ? 1 : -1) * pv * qty;
+							BookTrade(row, rpnl, ref equity, ref peak, ref dayPnl, ref dayStopped, dayProfit, dayLoss);
 							inPos = false;
+							LogTrade(log, list, entryBar, i, entryType, isLong, entry, r.C, rpnl, "Reverse");
 						}
 						if (!inPos && !dayStopped)
 						{
@@ -1121,13 +1148,24 @@ namespace NinjaTrader.NinjaScript.Strategies
 							isLong	= sigLong;
 							entry	= r.C;
 							entryBar = i;
+							entryType = t;
 							stop	= entry + (isLong ? -stopTicks : stopTicks) * tick;
+							initStop = stop;
 							target	= entry + (isLong ? targetTicks : -targetTicks) * tick;
 						}
 					}
 				}
 			}
 			return row;		// a trade still open on the last candle is not counted
+		}
+
+		private static void LogTrade(List<SimTrade> log, List<BarRec> list, int entryBar, int exitBar, int type, bool isLong,
+			double entry, double exit, double pnl, string reason)
+		{
+			if (log == null || entryBar < 0 || entryBar >= list.Count || exitBar >= list.Count || list[entryBar] == null || list[exitBar] == null)
+				return;
+			log.Add(new SimTrade { EntryTime = list[entryBar].Time, ExitTime = list[exitBar].Time, Type = type, Long = isLong,
+				Entry = entry, Exit = exit, Pnl = pnl, Reason = reason, Bars = exitBar - entryBar });
 		}
 
 		/// <summary>Books one closed simulated trade: totals, drawdown, and the session's daily limits.</summary>
@@ -1199,6 +1237,42 @@ namespace NinjaTrader.NinjaScript.Strategies
 		}
 
 		/// <summary>Fallback before the panel's ATM list is ready: reads the saved template XML.</summary>
+		/// <summary>Reads stop / target (ticks) and quantity from a saved ATM template. False if missing or not in ticks.</summary>
+		private bool ReadAtmTemplate(string template, out double stopT, out double targetT, out double qty)
+		{
+			stopT = targetT = qty = 0;
+			if (string.IsNullOrWhiteSpace(template))
+				return false;
+			try
+			{
+				string file = Path.Combine(NinjaTrader.Core.Globals.UserDataDir, "templates", "AtmStrategy", template + ".xml");
+				if (!File.Exists(file))
+					return false;
+				XmlDocument doc = new XmlDocument();
+				doc.Load(file);
+				string mode = FirstText(doc, "CalculationMode");
+				CalculationMode cm = CalculationMode.Ticks;
+				if (!string.IsNullOrEmpty(mode))
+					Enum.TryParse(mode, true, out cm);
+				if (cm != CalculationMode.Ticks && cm != CalculationMode.Pips)
+					return false;
+				double s = ParseD(FirstText(doc, "StopLoss"));
+				double t = ParseD(FirstText(doc, "Target"));
+				double q = ParseD(FirstText(doc, "Quantity"));
+				if (double.IsNaN(s) || s <= 0)
+					return false;
+				stopT	= s;
+				targetT	= double.IsNaN(t) ? 0 : t;
+				qty		= q > 0 ? q : 1;
+				return true;
+			}
+			catch (Exception ex)
+			{
+				Print(Name + " ATM file read: " + ex.Message);
+				return false;
+			}
+		}
+
 		private void LoadSimParamsFromTemplateFile(string template)
 		{
 			simStopTicks = simTargetTicks = simQty = 0;
@@ -1587,6 +1661,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 				// ---- Optimizer ----
 				BuildOptimizerSection(Section(root, "OPTIMIZER  (best stop / target)"));
 
+				// ---- Trades of one ATM ----
+				BuildTradesSection(Section(root, "TRADES  (one ATM, every trade)"));
+
 				// ---- Status ----
 				sec = Section(root, "STATUS");
 				txtStatus = InfoLine("");
@@ -1953,6 +2030,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 				}
 
 				RefreshOptimizer();
+				RefreshTrades();
 			}
 			catch (Exception ex)
 			{
@@ -2516,6 +2594,226 @@ namespace NinjaTrader.NinjaScript.Strategies
 			SetStatus("Chart test back on the ATM template values");
 			OnUiChanged(true);
 		}
+
+		#region Trades of one ATM
+
+		private int trRow = 2;						// index into TestMasks / TestNames - default BUY+SELL
+		private string trAtm = "";					// "" = the chart test's SL / TP
+		private List<SimTrade> trList;
+		private string trInfo = "Pick an ATM and a signal row, then press SHOW TRADES.";
+		private string trDesc = "";
+		private int trVersion, shownTrVersion = -1;
+		private Border btnTrAtm, btnTrRow, btnTrRun, btnTrExport;
+		private TextBlock txtTrInfo;
+		private Grid trGrid;
+		private const int TrShown = 60;				// newest trades listed in the panel (the CSV has all)
+
+		private void BuildTradesSection(StackPanel sec)
+		{
+			btnTrAtm = MakeBtn("", delegate
+			{
+				List<string> names = new List<string> { "" };
+				names.AddRange(PAAFAtmTemplateConverter.ListTemplates());
+				int k = names.IndexOf(trAtm);
+				trAtm = names[(k + 1) % names.Count];
+				RunTrades();
+			});
+			sec.Children.Add(btnTrAtm);
+
+			btnTrRow = MakeBtn("", delegate { trRow = (trRow + 1) % TestMasks.Length; RunTrades(); });
+			sec.Children.Add(btnTrRow);
+
+			Grid g = Columns(3);
+			btnTrRun	= MakeBtn("SHOW TRADES", delegate { RunTrades(); });
+			btnTrExport	= MakeBtn("Export CSV", delegate { ExportTrades(); });
+			Border btnFolder = MakeBtn("Open folder", delegate { OpenExportFolder(); });
+			SetBtn(btnFolder, "Open folder", Color.FromRgb(60, 60, 75), Colors.White);
+			Grid.SetColumn(btnTrRun, 0); Grid.SetColumn(btnTrExport, 1); Grid.SetColumn(btnFolder, 2);
+			g.Children.Add(btnTrRun); g.Children.Add(btnTrExport); g.Children.Add(btnFolder);
+			sec.Children.Add(g);
+
+			txtTrInfo = InfoLine("");
+			sec.Children.Add(txtTrInfo);
+
+			trGrid = new Grid { Margin = new Thickness(0, 3 * ui, 0, 0) };
+			foreach (double w in new double[] { 1.6, 1.1, 1.1, 1.1, 1.2 })
+				trGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(w, GridUnitType.Star) });
+			sec.Children.Add(trGrid);
+
+			TextBlock note = InfoLine("Same simulation as the chart test (your filters, confirmation, trail, reverse and daily limits), "
+				+ "with the stop / target / quantity of the ATM picked here. Newest first; Export CSV writes every trade. The optimizer is not changed.");
+			note.FontStyle = FontStyles.Italic;
+			note.Foreground = Frozen(Color.FromRgb(130, 130, 130));
+			sec.Children.Add(note);
+		}
+
+		private void RefreshTrades()
+		{
+			if (btnTrAtm == null)
+				return;
+			SetBtn(btnTrAtm, "ATM: " + (trAtm == "" ? "chart test SL / TP" : trAtm) + "   (click to change)", Color.FromRgb(45, 45, 60), Colors.White);
+			SetBtn(btnTrRow, "Signals: " + TestNames[trRow] + "   (click to change)", Color.FromRgb(45, 45, 60), Colors.White);
+			SetBtn(btnTrRun, "SHOW TRADES", Color.FromRgb(20, 140, 160), Colors.White);
+			SetBtn(btnTrExport, "Export CSV", trList != null && trList.Count > 0 ? Color.FromRgb(60, 60, 75) : OffBg, Colors.White);
+			txtTrInfo.Text = trInfo;
+
+			if (shownTrVersion == trVersion)
+				return;
+			shownTrVersion = trVersion;
+			trGrid.Children.Clear();
+			trGrid.RowDefinitions.Clear();
+			List<SimTrade> list = trList;
+			if (list == null || list.Count == 0)
+				return;
+
+			TrRow(0, new[] { "Entry", "Side", "Exit", "P&L", "Total" }, Color.FromRgb(150, 150, 150), true);
+			double[] totals = new double[list.Count];
+			double run = 0;
+			for (int k = 0; k < list.Count; k++) { run += list[k].Pnl; totals[k] = run; }
+			int row = 1;
+			for (int k = list.Count - 1; k >= 0 && row <= TrShown; k--, row++)
+			{
+				SimTrade t = list[k];
+				string side = (t.Long ? "L " : "S ") + ShortSig(t.Type);
+				Color fg = t.Pnl >= 0 ? Color.FromRgb(120, 220, 120) : Color.FromRgb(240, 90, 90);
+				TrRow(row, new[] { t.EntryTime.ToString("dd.MM HH:mm", CultureInfo.InvariantCulture), side, t.Reason, Money(t.Pnl), Money(totals[k]) }, fg, false);
+			}
+		}
+
+		private static string ShortSig(int type)
+		{
+			switch (type)
+			{
+				case SIG_BUY: return "BUY";
+				case SIG_SELL: return "SELL";
+				case SIG_CLONG: return "C-L";
+				case SIG_CSHORT: return "C-S";
+				default: return "?";
+			}
+		}
+
+		private void TrRow(int row, string[] cells, Color fg, bool bold)
+		{
+			trGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+			for (int c = 0; c < cells.Length; c++)
+			{
+				TextBlock tb = new TextBlock { Text = cells[c], FontSize = 10.5 * ui, FontFamily = new FontFamily("Consolas"),
+					FontWeight = bold ? FontWeights.Bold : FontWeights.Normal, Foreground = Frozen(fg),
+					HorizontalAlignment = c < 3 ? HorizontalAlignment.Left : HorizontalAlignment.Right, Margin = new Thickness(0, 1 * ui, 0, 1 * ui) };
+				Grid.SetRow(tb, row);
+				Grid.SetColumn(tb, c);
+				trGrid.Children.Add(tb);
+			}
+		}
+
+		/// <summary>Simulates every loaded candle with the picked ATM and signal row and keeps each trade.</summary>
+		private void RunTrades()
+		{
+			double stopT, tgtT, qty;
+			string from;
+			if (trAtm == "")
+			{
+				stopT	= simStopTicks > 0 ? simStopTicks : TestStopTicks;
+				tgtT	= simTargetTicks > 0 ? simTargetTicks : TestTargetTicks;
+				qty		= simQty > 0 ? simQty : TestQuantity;
+				from	= "chart test";
+			}
+			else if (!ReadAtmTemplate(trAtm, out stopT, out tgtT, out qty))
+			{
+				trList = null;
+				trInfo = "ATM '" + trAtm + "' could not be read (missing, or its stop / target is not in ticks).";
+				trVersion++;
+				return;
+			}
+			else
+				from = trAtm;
+
+			List<BarRec> snap;
+			lock (recsLock)
+				snap = new List<BarRec>(recs);
+			int n = snap.Count;
+			int start = TestBars > 0 ? Math.Max(1, n - TestBars) : 1;
+			if (n - start < 10)
+			{
+				trList = null;
+				trInfo = "Not enough bars on the chart.";
+				trVersion++;
+				return;
+			}
+
+			bool useEma = emaOn, useMacd = macdOn, useTime = timeOn, rev = reverseOn;
+			int conf = confCount, trail = trailMode;
+			List<SimTrade> log = new List<SimTrade>();
+			TestRow r = Simulate(snap, start, n, TestMasks[trRow], useEma, useMacd, useTime, conf, trail, rev, stopT, tgtT, qty, MaxProfit, MaxLoss, log);
+
+			int streak = 0, worst = 0;
+			foreach (SimTrade t in log)
+			{
+				streak = t.Pnl < 0 ? streak + 1 : 0;
+				worst = Math.Max(worst, streak);
+			}
+			CultureInfo ci = CultureInfo.InvariantCulture;
+			string reasons = string.Join("  ", log.GroupBy(t => t.Reason).OrderByDescending(x => x.Count()).Select(x => x.Key + " " + x.Count()));
+			trDesc = TestNames[trRow] + " | ATM " + from + " | SL " + stopT.ToString(ci) + "t TP " + (tgtT > 0 ? tgtT.ToString(ci) + "t" : "none") + " x" + qty.ToString(ci)
+				+ " | EMA " + (useEma ? "on" : "off") + " | MACD " + (useMacd ? "on" : "off") + " | TIME " + (useTime ? StartTime + "-" + EndTime : "off")
+				+ " | Conf " + conf + " | Reverse " + (rev ? "on" : "off") + " | Trail " + TrailLabel(trail)
+				+ " | Daily profit " + (MaxProfit > 0 ? MaxProfit.ToString("0", ci) : "off") + " | Daily loss " + (MaxLoss > 0 ? MaxLoss.ToString("0", ci) : "off");
+			trList = log;
+			trInfo = "SL " + stopT + "t   TP " + (tgtT > 0 ? tgtT + "t" : "none") + "   x" + qty + "   (" + from + ")"
+				+ "\n" + r.Trades + " trades   " + WinPct(r) + "% win   " + Money(r.Net) + "   PF " + r.PF.ToString("0.00", ci)
+				+ "\nMax drawdown " + Money(-r.MaxDD) + "   longest losing streak " + worst + "   over " + r.Days + " sessions"
+				+ (log.Count > 0 ? "\nExits: " + reasons : "")
+				+ (log.Count > TrShown ? "\nShowing the newest " + TrShown + " - Export CSV has all " + log.Count + "." : "");
+			trVersion++;
+		}
+
+		private void ExportTrades()
+		{
+			List<SimTrade> list = trList;
+			if (list == null || list.Count == 0)
+			{
+				SetStatus("Press SHOW TRADES first, then export");
+				return;
+			}
+			try
+			{
+				string dir = ExportFolder();
+				Directory.CreateDirectory(dir);
+				string inst = Instrument.FullName.Replace(" ", "_").Replace("/", "-");
+				string atm = (trAtm == "" ? "charttest" : trAtm);
+				foreach (char c in Path.GetInvalidFileNameChars())
+					atm = atm.Replace(c, '_');
+				string file = Path.Combine(dir, "PAAF_trades_" + inst + "_" + TestNames[trRow].Replace("C-L+C-S", "CLONG_CSHORT").Replace("+", "")
+					+ "_" + atm.Replace(" ", "_") + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".csv");
+
+				CultureInfo ci = CultureInfo.InvariantCulture;
+				System.Text.StringBuilder sb = new System.Text.StringBuilder();
+				sb.AppendLine("# PAAF trades;" + Instrument.FullName + ";" + BarsPeriod + ";" + trDesc.Replace(";", ","));
+				sb.AppendLine("n;entry_time;exit_time;side;pattern;entry;exit;reason;ticks;pnl;total;candles");
+				double total = 0;
+				double tick = TickSize;
+				for (int k = 0; k < list.Count; k++)
+				{
+					SimTrade t = list[k];
+					total += t.Pnl;
+					double ticks = tick > 0 ? Math.Round((t.Exit - t.Entry) * (t.Long ? 1 : -1) / tick) : 0;
+					sb.AppendLine(string.Join(";", new string[] {
+						(k + 1).ToString(ci),
+						t.EntryTime.ToString("yyyy-MM-dd HH:mm:ss", ci), t.ExitTime.ToString("yyyy-MM-dd HH:mm:ss", ci),
+						t.Long ? "Long" : "Short", SigName[t.Type],
+						t.Entry.ToString(ci), t.Exit.ToString(ci), t.Reason, ticks.ToString("0", ci),
+						t.Pnl.ToString("0.00", ci), total.ToString("0.00", ci), t.Bars.ToString(ci) }));
+				}
+				File.WriteAllText(file, sb.ToString());
+				SetStatus("Exported " + list.Count + " trades to " + file);
+			}
+			catch (Exception ex)
+			{
+				SetStatus("Export failed: " + ex.Message);
+			}
+		}
+
+		#endregion
 
 		private string ExportFolder()
 		{

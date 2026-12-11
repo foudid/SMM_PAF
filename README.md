@@ -37,6 +37,7 @@ Every pattern is drawn on the chart. Patterns blocked by a filter are drawn **fa
 - **Header** – PAAF, account, total PnL (realized + open), unrealized, position.
 - **Signals** – each button cycles **Off → Single → Repeat**. *Single* turns itself off after one entry; *Repeat* keeps trading the pattern until you switch it off.
 - **Confirmation candles** – 0-3: after the pattern, wait for N more candles of the same colour with the dot on the right side of the body.
+- **Reverse on opposite signal** – *Off* (default): while a trade is open, every new signal is skipped and the trade runs to its stop or target. *ON*: an armed signal in the **opposite** direction (that passes the filters and confirmation) closes the open trade at market and enters the new one with the ATM. A signal in the same direction is still skipped. The chart test and optimizer use the same switch (the trade is closed at the signal candle's close), and the optimizer CSV header says *Reverse on / off*. Start value: *02. Signals → Reverse on opposite signal at start*.
 - **Filters**
   - **EMA**: long only if the candle closes above the EMA (100), short only below.
   - **MACD**: the MACD(10,14,6) *Avg* line rescaled 0-100 over the last N candles (100 = its highest, 0 = its lowest). Short only when ≥ 90, long only when ≤ 10, nothing in between. Live value shown under the buttons.

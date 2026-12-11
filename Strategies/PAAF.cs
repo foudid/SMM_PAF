@@ -19,6 +19,8 @@
 //                07-Dec-2026  1.5  Optimizer: ranking choice (default weakest PF of train / test), hide test losers, card for your own SL / TP.
 //                07-Dec-2026  1.6  Optimizer: daily profit / loss search, "net per $ of drawdown" ranking.
 //                07-Dec-2026  1.7  Chart test: daily limits also close the open trade at the limit price, as live does.
+//                11-Dec-2026  1.8  REVERSE switch: an opposite signal closes the open trade and takes the new one
+//                                  (live, chart test and optimizer). Off = the opposite signal is skipped, as before.
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -152,6 +154,14 @@ namespace NinjaTrader.NinjaScript.Strategies
 		private volatile bool emaOn, macdOn, timeOn;
 		private volatile int trailMode;			// 0 off, 1-4 candles, 5 Bollinger
 		private volatile int confCount;			// 0-3 confirmation candles
+		private volatile bool reverseOn;		// opposite signal closes the open trade and takes the new one
+
+		// Reversal in progress (data thread only): close sent, waiting to be flat before the new entry.
+		private int revType = -1;
+		private BarRec revRec;
+		private string revTemplate;
+		private int revStartTick;
+		private bool revFlattened;
 		private volatile string liveTemplate = "";
 
 		// ATM tracking.
@@ -213,6 +223,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 				// 02 Signals
 				DojiPercent						= 20;
 				DefaultConfirmationCandles		= 0;
+				ReverseOnAtStart				= false;
 				ShowSignalLabels				= true;
 				ShowFilteredSignals				= true;
 				BuyColor						= Brushes.Lime;
@@ -289,6 +300,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 				timeOn		= TimeFilterOnAtStart;
 				trailMode	= (int)TrailAtStart;
 				confCount	= Math.Max(0, Math.Min(3, DefaultConfirmationCandles));
+				reverseOn	= ReverseOnAtStart;
 				liveTemplate = AtmTemplate ?? "";
 				LoadSimParamsFromTemplateFile(liveTemplate);
 			}
@@ -342,6 +354,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			if (CurrentBar >= BarsRequiredToTrade)
 			{
 				ApplyTrail(rec);
+				ContinueReverse();
 				if (!halted)
 				{
 					ProcessPending(rec);
@@ -556,9 +569,21 @@ namespace NinjaTrader.NinjaScript.Strategies
 				return;
 			}
 
+			if (revType >= 0)
+			{
+				SetStatus(SigName[t] + " skipped - reversal in progress");
+				return;
+			}
+
 			string reason;
 			if (!CanOpen(out reason))
 			{
+				Position pos = GetAccountPosition();
+				if (reverseOn && pos != null && (pos.MarketPosition == MarketPosition.Long) != IsLongSig(t))
+				{
+					StartReverse(t, rec, tpl);
+					return;
+				}
 				SetStatus(SigName[t] + " skipped - " + reason);
 				return;
 			}
@@ -568,6 +593,85 @@ namespace NinjaTrader.NinjaScript.Strategies
 			if (arm[t] == PAAFArm.Single)
 				arm[t] = PAAFArm.Off;
 			SetStatus(SigName[t] + " entered (" + tpl + ")");
+		}
+
+		/// <summary>REVERSE on: an opposite signal closes the open trade; the new entry follows once the account is flat.</summary>
+		private void StartReverse(int t, BarRec rec, string tpl)
+		{
+			revType			= t;
+			revRec			= rec;
+			revTemplate		= tpl;
+			revStartTick	= Environment.TickCount;
+			revFlattened	= false;
+			pending.Clear();
+
+			bool closed = false;
+			string id = atmId;
+			if (id != null && atmCreated)
+			{
+				try
+				{
+					AtmStrategyClose(id);
+					closed = true;
+				}
+				catch (Exception ex)
+				{
+					Print(Name + " ATM close error: " + ex.Message);
+				}
+			}
+			if (!closed)
+			{
+				revFlattened = true;
+				FlattenInstrument();
+			}
+			SetStatus(SigName[t] + " - reversing: closing the " + (IsLongSig(t) ? "short" : "long"));
+			ContinueReverse();
+		}
+
+		/// <summary>Called on every candle and every 250 ms: enters the reversal trade once flat.</summary>
+		private void ContinueReverse()
+		{
+			if (revType < 0)
+				return;
+			if (halted)
+			{
+				CancelReverse("Reversal cancelled - " + haltReason + " hit");
+				return;
+			}
+
+			string reason;
+			if (CanOpen(out reason))
+			{
+				int t = revType;
+				BarRec rec = revRec;
+				string tpl = revTemplate;
+				CancelReverse(null);
+				SendAtm(IsLongSig(t), tpl);
+				if (rec != null)
+					rec.Entered = t;
+				if (arm[t] == PAAFArm.Single)
+					arm[t] = PAAFArm.Off;
+				SetStatus(SigName[t] + " entered - reversed (" + tpl + ")");
+				return;
+			}
+
+			int age = Environment.TickCount - revStartTick;
+			if (age > 3000 && !revFlattened)
+			{
+				revFlattened = true;			// the ATM close did not leave the account flat: flatten the instrument
+				FlattenInstrument();
+			}
+			else if (age > 15000)
+				CancelReverse("Reversal cancelled - still not flat after 15 s (" + reason + ")");
+		}
+
+		private void CancelReverse(string status)
+		{
+			revType = -1;
+			revRec = null;
+			revTemplate = null;
+			if (status != null)
+				SetStatus(status);
 		}
 
 		private bool CanOpen(out string reason)
@@ -781,6 +885,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			{
 				lastLimitCheck = now;
 				CheckLimits();
+				ContinueReverse();
 			}
 			if (ShowPositionLabels && now - lastRefresh >= 250 && GetAccountPosition() != null)
 			{
@@ -813,6 +918,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			halted		= true;
 			haltReason	= reason;
 			pending.Clear();
+			CancelReverse(null);
 			for (int i = 0; i < 4; i++) arm[i] = PAAFArm.Off;
 			FlattenInstrument();
 			SetStatus(reason + " hit - flattened, trading halted until next session");
@@ -845,7 +951,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			int n = snap.Count;
 			int start = TestBars > 0 ? Math.Max(1, n - TestBars) : 1;
 
-			bool useEma = emaOn, useMacd = macdOn, useTime = timeOn;
+			bool useEma = emaOn, useMacd = macdOn, useTime = timeOn, rev = reverseOn;
 			int conf = confCount, trail = trailMode;
 			double stopT = simStopTicks > 0 ? simStopTicks : TestStopTicks;
 			double tgtT = simTargetTicks > 0 ? simTargetTicks : TestTargetTicks;
@@ -853,7 +959,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 			TestRow[] rows = new TestRow[TestMasks.Length];
 			for (int k = 0; k < TestMasks.Length; k++)
-				rows[k] = Simulate(snap, start, TestMasks[k], useEma, useMacd, useTime, conf, trail, stopT, tgtT, qty, MaxProfit, MaxLoss);
+				rows[k] = Simulate(snap, start, TestMasks[k], useEma, useMacd, useTime, conf, trail, rev, stopT, tgtT, qty, MaxProfit, MaxLoss);
 
 			testRows	= rows;
 			testCandles	= Math.Max(0, n - start);
@@ -861,15 +967,16 @@ namespace NinjaTrader.NinjaScript.Strategies
 		}
 
 		private TestRow Simulate(List<BarRec> list, int start, int mask, bool useEma, bool useMacd, bool useTime,
-			int conf, int trail, double stopTicks, double targetTicks, double qty, double dayProfit, double dayLoss)
+			int conf, int trail, bool rev, double stopTicks, double targetTicks, double qty, double dayProfit, double dayLoss)
 		{
-			return Simulate(list, start, list.Count, mask, useEma, useMacd, useTime, conf, trail, stopTicks, targetTicks, qty, dayProfit, dayLoss);
+			return Simulate(list, start, list.Count, mask, useEma, useMacd, useTime, conf, trail, rev, stopTicks, targetTicks, qty, dayProfit, dayLoss);
 		}
 
 		/// <summary>Simulates bars [start, end). A trade still open at 'end' is not counted.
-		/// dayProfit / dayLoss (0 = off): once the session's closed trades reach +dayProfit or -dayLoss, no new trade until the next session.</summary>
+		/// dayProfit / dayLoss (0 = off): once the session's closed trades reach +dayProfit or -dayLoss, no new trade until the next session.
+		/// rev: an opposite signal closes the open trade at that candle's close and opens the new one there.</summary>
 		private TestRow Simulate(List<BarRec> list, int start, int end, int mask, bool useEma, bool useMacd, bool useTime,
-			int conf, int trail, double stopTicks, double targetTicks, double qty, double dayProfit, double dayLoss)
+			int conf, int trail, bool rev, double stopTicks, double targetTicks, double qty, double dayProfit, double dayLoss)
 		{
 			double equity = 0, peak = 0;
 			double dayPnl = 0;
@@ -879,6 +986,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			double pv		= Instrument.MasterInstrument.PointValue;
 			bool inPos		= false, isLong = false;
 			double entry	= 0, stop = 0, target = 0;
+			int entryBar	= -1;
 			List<Pending> pend = new List<Pending>();
 
 			for (int i = Math.Max(0, start); i < Math.Min(end, list.Count); i++)
@@ -936,18 +1044,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 					if (!double.IsNaN(exit))
 					{
 						double pnl = (exit - entry) * (isLong ? 1 : -1) * pv * qty;
-						row.Trades++;
-						row.Net += pnl;
-						if (pnl > 0) { row.Wins++; row.GrossWin += pnl; }
-						else row.GrossLoss -= pnl;
-						equity += pnl;
-						peak = Math.Max(peak, equity);
-						row.MaxDD = Math.Max(row.MaxDD, peak - equity);
+						BookTrade(row, pnl, ref equity, ref peak, ref dayPnl, ref dayStopped, dayProfit, dayLoss);
 						inPos = false;
-
-						dayPnl += pnl;
-						if (!dayStopped && dayProfit > 0 && dayPnl >= dayProfit - 1e-6) { dayStopped = true; row.ProfitDays++; }
-						else if (!dayStopped && dayLoss > 0 && dayPnl <= -dayLoss + 1e-6) { dayStopped = true; row.LossDays++; }
 					}
 					else if (trail != 0)
 					{
@@ -979,11 +1077,18 @@ namespace NinjaTrader.NinjaScript.Strategies
 					if (p.Remaining <= 0)
 					{
 						pend.Remove(p);
-						if (!inPos)
+						bool sigLong = IsLongSig(p.Type);
+						if (inPos && rev && sigLong != isLong && entryBar != i)
+						{
+							BookTrade(row, (r.C - entry) * (isLong ? 1 : -1) * pv * qty, ref equity, ref peak, ref dayPnl, ref dayStopped, dayProfit, dayLoss);
+							inPos = false;
+						}
+						if (!inPos && !dayStopped)
 						{
 							inPos	= true;
-							isLong	= IsLongSig(p.Type);
+							isLong	= sigLong;
 							entry	= r.C;
+							entryBar = i;
 							stop	= entry + (isLong ? -stopTicks : stopTicks) * tick;
 							target	= entry + (isLong ? targetTicks : -targetTicks) * tick;
 						}
@@ -1000,17 +1105,44 @@ namespace NinjaTrader.NinjaScript.Strategies
 						if (!pend.Any(x => x.Type == t))
 							pend.Add(new Pending { Type = t, Remaining = conf, LastBar = i });
 					}
-					else if (!inPos)
+					else
 					{
-						inPos	= true;
-						isLong	= IsLongSig(t);
-						entry	= r.C;
-						stop	= entry + (isLong ? -stopTicks : stopTicks) * tick;
-						target	= entry + (isLong ? targetTicks : -targetTicks) * tick;
+						bool sigLong = IsLongSig(t);
+						if (inPos && rev && sigLong != isLong && entryBar != i)
+						{
+							BookTrade(row, (r.C - entry) * (isLong ? 1 : -1) * pv * qty, ref equity, ref peak, ref dayPnl, ref dayStopped, dayProfit, dayLoss);
+							inPos = false;
+						}
+						if (!inPos && !dayStopped)
+						{
+							inPos	= true;
+							isLong	= sigLong;
+							entry	= r.C;
+							entryBar = i;
+							stop	= entry + (isLong ? -stopTicks : stopTicks) * tick;
+							target	= entry + (isLong ? targetTicks : -targetTicks) * tick;
+						}
 					}
 				}
 			}
 			return row;		// a trade still open on the last candle is not counted
+		}
+
+		/// <summary>Books one closed simulated trade: totals, drawdown, and the session's daily limits.</summary>
+		private static void BookTrade(TestRow row, double pnl, ref double equity, ref double peak, ref double dayPnl, ref bool dayStopped,
+			double dayProfit, double dayLoss)
+		{
+			row.Trades++;
+			row.Net += pnl;
+			if (pnl > 0) { row.Wins++; row.GrossWin += pnl; }
+			else row.GrossLoss -= pnl;
+			equity += pnl;
+			peak = Math.Max(peak, equity);
+			row.MaxDD = Math.Max(row.MaxDD, peak - equity);
+
+			dayPnl += pnl;
+			if (!dayStopped && dayProfit > 0 && dayPnl >= dayProfit - 1e-6) { dayStopped = true; row.ProfitDays++; }
+			else if (!dayStopped && dayLoss > 0 && dayPnl <= -dayLoss + 1e-6) { dayStopped = true; row.LossDays++; }
 		}
 
 		/// <summary>Reads stop / target / quantity from the ATM picked in the panel.</summary>
@@ -1311,7 +1443,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 		private TextBlock txtAccount, txtPnl, txtUnreal, txtPos, txtMacd, txtWindow, txtStatus, txtLimits, txtHalt, txtTestHeader, txtStart, txtEnd, txtMaxProfit, txtMaxLoss;
 		private Border haltBox;
 		private readonly Border[] btnSig = new Border[4];
-		private Border btnConf, btnEma, btnMacd, btnTime, btnTrail, btnFlatten;
+		private Border btnConf, btnRev, btnEma, btnMacd, btnTime, btnTrail, btnFlatten;
 		private Grid testGrid;
 		private int shownTestVersion = -1;
 		private double ui = 1.0;
@@ -1386,6 +1518,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 				sec.Children.Add(sg);
 				btnConf = MakeBtn("Confirmation Off", delegate { confCount = (confCount + 1) % 4; OnUiChanged(true); });
 				sec.Children.Add(btnConf);
+				btnRev = MakeBtn("Reverse Off", delegate { reverseOn = !reverseOn; OnUiChanged(true); });
+				sec.Children.Add(btnRev);
 
 				// ---- Filters ----
 				sec = Section(root, "FILTERS");
@@ -1414,7 +1548,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 				atmSelector.Loaded += OnAtmSelectorLoaded;
 				atmSelector.SelectionChanged += OnAtmSelectionChanged;
 				sec.Children.Add(atmSelector);
-				btnFlatten = MakeBtn("FLATTEN", delegate { OnDataThread(delegate { pending.Clear(); FlattenInstrument(); SetStatus("Flatten (panel)"); }); });
+				btnFlatten = MakeBtn("FLATTEN", delegate { OnDataThread(delegate { pending.Clear(); CancelReverse(null); FlattenInstrument(); SetStatus("Flatten (panel)"); }); });
 				SetBtn(btnFlatten, "FLATTEN", Color.FromRgb(200, 30, 30), Colors.White);
 				sec.Children.Add(btnFlatten);
 
@@ -1443,7 +1577,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 				testGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 				testGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
 				sec.Children.Add(testGrid);
-				TextBlock note = InfoLine("Approximate: entries at candle close; if stop and target are both inside one candle, the stop counts. ATM auto-breakeven / auto-trail are not simulated.");
+				TextBlock note = InfoLine("Approximate: entries at candle close; if stop and target are both inside one candle, the stop counts. Reverse: the opposite signal closes the trade at its candle close. ATM auto-breakeven / auto-trail are not simulated.");
 				note.FontStyle = FontStyles.Italic;
 				note.Foreground = Frozen(Color.FromRgb(130, 130, 130));
 				sec.Children.Add(note);
@@ -1766,6 +1900,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 				}
 				int cc = confCount;
 				SetBtn(btnConf, cc == 0 ? "Confirmation candles: Off" : ("Confirmation candles: " + cc), cc == 0 ? OffBg : Color.FromRgb(106, 90, 205), Colors.White);
+				bool rv = reverseOn;
+				SetBtn(btnRev, rv ? "Reverse on opposite signal: ON" : "Reverse on opposite signal: Off", rv ? Color.FromRgb(200, 120, 0) : OffBg, Colors.White);
 
 				// Filters.
 				SetBtn(btnEma, "EMA " + (emaOn ? "ON" : "OFF"), emaOn ? Color.FromRgb(20, 140, 160) : OffBg, Colors.White);
@@ -1833,7 +1969,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			double qty = simQty > 0 ? simQty : TestQuantity;
 			txtTestHeader.Text = testCandles + " candles   SL " + stopT + "t   TP " + (tgtT > 0 ? tgtT + "t" : "none") + "   x" + qty
 				+ "\nfrom " + (simSource == "ATM" || simSource == "ATM file" ? "ATM template" : (simSource.StartsWith("Optimizer") ? simSource : "fallback settings"))
-				+ "   |   Conf " + confCount + "   Trail " + TrailLabel(trailMode)
+				+ "   |   Conf " + confCount + "   Rev " + (reverseOn ? "on" : "off") + "   Trail " + TrailLabel(trailMode)
 				+ "\nDaily profit " + (MaxProfit > 0 ? Money(MaxProfit) : "off") + "   Daily loss " + (MaxLoss > 0 ? Money(MaxLoss) : "off");
 
 			testGrid.Children.Clear();
@@ -2246,7 +2382,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			int split = trainPct >= 100 ? n : start + (int)((n - start) * trainPct / 100.0);
 			int mask = TestMasks[optRow];
 			string rowName = TestNames[optRow];
-			bool useEma = emaOn, useMacd = macdOn, useTime = timeOn;
+			bool useEma = emaOn, useMacd = macdOn, useTime = timeOn, rev = reverseOn;
 			int conf = confCount, trail = trailMode;
 			double qty = simQty > 0 ? simQty : TestQuantity;
 
@@ -2282,7 +2418,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 			DateTime from = snap[Math.Min(start, n - 1)] != null ? snap[Math.Min(start, n - 1)].Time : DateTime.MinValue;
 			DateTime cut = split < n && snap[split] != null ? snap[split].Time : DateTime.MaxValue;
 			optRunDesc = rowName + " | EMA " + (useEma ? "on" : "off") + " | MACD " + (useMacd ? "on" : "off") + " | TIME " + (useTime ? StartTime + "-" + EndTime : "off")
-				+ " | Conf " + conf + " | Trail " + TrailLabel(trail) + " | Qty " + qty
+				+ " | Conf " + conf + " | Reverse " + (rev ? "on" : "off") + " | Trail " + TrailLabel(trail) + " | Qty " + qty
 				+ " | Daily profit " + (MaxProfit > 0 ? MaxProfit.ToString("0", CultureInfo.InvariantCulture) : "off") + " | Daily loss " + (MaxLoss > 0 ? MaxLoss.ToString("0", CultureInfo.InvariantCulture) : "off");
 			if (kind == 1)
 				optRunDesc += " | Searched daily limits with SL " + curStop + " / TP " + curTarget;
@@ -2303,8 +2439,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 								foreach (double dl in losses)
 								{
 									OptResult r = new OptResult { Stop = sTicks, Target = tTicks, DayProfit = dp, DayLoss = dl };
-									r.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty, dp, dl);
-									r.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, sTicks, tTicks, qty, dp, dl) : new TestRow();
+									r.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, rev, sTicks, tTicks, qty, dp, dl);
+									r.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, rev, sTicks, tTicks, qty, dp, dl) : new TestRow();
 									all.Add(r);
 								}
 
@@ -2312,8 +2448,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 					if (cur == null)
 					{
 						cur = new OptResult { Stop = curStop, Target = curTarget, DayProfit = curProfit, DayLoss = curLoss };
-						cur.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, curStop, curTarget, qty, curProfit, curLoss);
-						cur.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, curStop, curTarget, qty, curProfit, curLoss) : new TestRow();
+						cur.Train = Simulate(snap, start, split, mask, useEma, useMacd, useTime, conf, trail, rev, curStop, curTarget, qty, curProfit, curLoss);
+						cur.Test = split < n ? Simulate(snap, split, n, mask, useEma, useMacd, useTime, conf, trail, rev, curStop, curTarget, qty, curProfit, curLoss) : new TestRow();
 					}
 
 					lock (optLock)
@@ -2469,6 +2605,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 		[Range(0, 3)]
 		[Display(Name = "Confirmation candles at start", Order = 2, GroupName = "02. Signals", Description = "0-3. Can be changed from the panel.")]
 		public int DefaultConfirmationCandles { get; set; }
+
+		[Display(Name = "Reverse on opposite signal at start", Order = 9, GroupName = "02. Signals", Description = "On: an opposite signal closes the open trade and takes the new one. Off: it is skipped. Can be changed from the panel.")]
+		public bool ReverseOnAtStart { get; set; }
 
 		[Display(Name = "Show signal labels", Order = 3, GroupName = "02. Signals")]
 		public bool ShowSignalLabels { get; set; }

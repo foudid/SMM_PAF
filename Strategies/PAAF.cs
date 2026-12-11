@@ -24,6 +24,7 @@
 //                11-Dec-2026  1.9  Chart test / optimizer: C-L+C-S row (Continue Long + Continue Short together).
 //                11-Dec-2026  2.0  TRADES section: every simulated trade of one ATM (or the chart test's SL / TP) and one
 //                                  signal row, with exit reason, running total, losing streak; CSV export. Optimizer unchanged.
+//                11-Dec-2026  2.1  Wider panel (300 px, was 245) and a "Panel width" setting in 10. Panel.
 //////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #region Using declarations
@@ -84,7 +85,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 	public class PAAF : Strategy
 	{
-		public const string Version = "2.0";
+		public const string Version = "2.1";
 
 		#region Signal constants
 
@@ -287,6 +288,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
 				// 10 Panel
 				PanelScale						= 1.0;
+				PanelWidth						= 300;
 
 				// 11 Optimizer
 				OptStopMin						= 20;
@@ -1543,7 +1545,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 					return;
 
 				ui = Math.Max(0.6, Math.Min(2.0, PanelScale));
-				double width = 245 * ui;
+				double width = Math.Max(220, Math.Min(600, PanelWidth)) * ui;
 
 				StackPanel root = new StackPanel();
 
@@ -3037,6 +3039,10 @@ namespace NinjaTrader.NinjaScript.Strategies
 		[Range(0.6, 2.0)]
 		[Display(Name = "Panel scale", Order = 1, GroupName = "10. Panel")]
 		public double PanelScale { get; set; }
+
+		[Range(220, 600)]
+		[Display(Name = "Panel width (px)", Order = 2, GroupName = "10. Panel", Description = "Width of the panel at scale 1.0 (default 300).")]
+		public int PanelWidth { get; set; }
 
 		[Range(1, 100000)]
 		[Display(Name = "Stop from (ticks)", Order = 1, GroupName = "11. Optimizer")]

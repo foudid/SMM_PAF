@@ -34,6 +34,8 @@ Every pattern is drawn on the chart. Patterns blocked by a filter are drawn **fa
 
 ## Panel
 
+Size: *10. Panel* → **Panel scale** (text and buttons) and **Panel width (px)** (default 300).
+
 - **Header** – PAAF, account, total PnL (realized + open), unrealized, position.
 - **Signals** – each button cycles **Off → Single → Repeat**. *Single* turns itself off after one entry; *Repeat* keeps trading the pattern until you switch it off.
 - **Confirmation candles** – 0-3: after the pattern, wait for N more candles of the same colour with the dot on the right side of the body.

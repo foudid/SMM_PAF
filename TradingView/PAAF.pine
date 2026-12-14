@@ -1,0 +1,331 @@
+// PAAF for TradingView - port of the NinjaTrader 8 strategy PAAF 2.1 (repo foudid/SMM_PAF).
+// SMM maths (Heiken Ashi, ATR(8) x 1.3 trend switch, EMA 21, candle colour, real-close dot), the four
+// patterns, EMA / MACD 0-100 / time filters, confirmation candles, stop / target in ticks, trail,
+// reverse on opposite signal and daily profit / loss limits - same rules as the NT8 chart test.
+//@version=6
+strategy("PAAF", overlay = true, pyramiding = 0, process_orders_on_close = true,
+     default_qty_type = strategy.fixed, default_qty_value = 1,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.75,
+     max_labels_count = 500)
+
+// ───────────────────────── Inputs ─────────────────────────
+const string G_PAT  = "01. Patterns (armed = traded)"
+armBuy    = input.bool(true,  "BUY  (Buy Long)",         group = G_PAT)
+armSell   = input.bool(true,  "SELL (Sell Short)",       group = G_PAT)
+armCLong  = input.bool(false, "C-LONG  (Cont. Long)",    group = G_PAT)
+armCShort = input.bool(false, "C-SHORT (Cont. Short)",   group = G_PAT)
+confN     = input.int(0, "Confirmation candles", minval = 0, maxval = 3, group = G_PAT,
+     tooltip = "After the pattern, wait for N more candles of the same colour with the dot on the right side of the body.")
+
+const string G_SMM  = "02. SMM match"
+useHA     = input.bool(true, "Heiken Ashi", group = G_SMM)
+coloring  = input.string("Trend", "Candle colour", options = ["Trend", "ProfitWave", "CandleBody"], group = G_SMM)
+dojiPct   = input.float(20, "Doji: body <= % of range (C-LONG / C-SHORT)", minval = 0, maxval = 100, group = G_SMM)
+
+const string G_FLT  = "03. Filters"
+emaOn     = input.bool(true, "EMA filter (long above, short below)", group = G_FLT)
+emaLen    = input.int(100, "EMA period", minval = 1, group = G_FLT)
+macdOn    = input.bool(false, "MACD 0-100 filter", group = G_FLT)
+macdFast  = input.int(10, "MACD fast", minval = 1, group = G_FLT)
+macdSlow  = input.int(14, "MACD slow", minval = 1, group = G_FLT)
+macdSmth  = input.int(6, "MACD smooth", minval = 1, group = G_FLT)
+macdLook  = input.int(50, "MACD 0-100 lookback", minval = 2, group = G_FLT)
+macdLow   = input.float(10, "Long only at or below", group = G_FLT)
+macdHigh  = input.float(90, "Short only at or above", group = G_FLT)
+timeOn    = input.bool(false, "Time filter", group = G_FLT)
+tStart    = input.string("07:00", "Start (HH:MM)", group = G_FLT)
+tEnd      = input.string("17:00", "End (HH:MM)", group = G_FLT)
+tz        = input.string("Europe/Zurich", "Time zone", group = G_FLT,
+     tooltip = "Checked on the candle close time, like NinjaTrader.")
+
+const string G_TRD  = "04. Trade"
+stopT     = input.float(150, "Stop (ticks)", minval = 1, group = G_TRD)
+tgtT      = input.float(80, "Target (ticks, 0 = none)", minval = 0, group = G_TRD)
+qty       = input.float(1, "Contracts", minval = 1, group = G_TRD)
+revOn     = input.bool(false, "Reverse on opposite signal", group = G_TRD,
+     tooltip = "On: an opposite signal closes the open trade and takes the new one. Off: it is skipped.")
+trailMode = input.string("Off", "Trail", options = ["Off", "Candles 1", "Candles 2", "Candles 3", "Candles 4", "Bollinger"], group = G_TRD)
+candleBuf = input.int(0, "Candle trail buffer (ticks)", minval = 0, group = G_TRD)
+bbLen     = input.int(15, "Bollinger period (trail)", minval = 1, group = G_TRD)
+bbBuf     = input.int(0, "Bollinger trail buffer (ticks)", minval = 0, group = G_TRD)
+
+const string G_DAY  = "05. Daily limits (per session, $)"
+dayProfit = input.float(0, "Daily profit target (0 = off)", minval = 0, group = G_DAY)
+dayLoss   = input.float(0, "Daily loss limit (0 = off)", minval = 0, group = G_DAY)
+
+const string G_SHOW = "06. Display"
+showCandles  = input.bool(true, "SMM candles (hide the normal candles in chart settings)", group = G_SHOW)
+showDot      = input.bool(true, "Real-close dot", group = G_SHOW)
+showFiltered = input.bool(true, "Show filtered signals (faded)", group = G_SHOW)
+showEma      = input.bool(true, "EMA filter line", group = G_SHOW)
+bullCol      = input.color(color.rgb(50, 205, 50), "Bullish", group = G_SHOW)
+bearCol      = input.color(color.rgb(220, 20, 60), "Bearish", group = G_SHOW)
+
+// ───────────────────────── Helpers ─────────────────────────
+// NinjaTrader EMA: seeded with the first value (not an SMA like ta.ema).
+ntEma(float src, int len) =>
+    var float e = na
+    float k = 2.0 / (1 + len)
+    e := na(e) ? src : src * k + (1 - k) * e
+    e
+
+parseMin(string s) =>
+    array<string> p = str.split(s, ":")
+    array.size(p) == 2 ? int(str.tonumber(array.get(p, 0))) * 60 + int(str.tonumber(array.get(p, 1))) : na
+
+// ───────────────────────── SMM ─────────────────────────
+var float hO = na
+var float hH = na
+var float hL = na
+var float hC = na
+float pO = hO
+float pC = hC
+if not useHA or na(pO)
+    hO := open
+    hH := high
+    hL := low
+    hC := close
+else
+    hC := (open + high + low + close) * 0.25
+    hO := (pO + pC) * 0.5
+    hH := math.max(high, hO)
+    hL := math.min(low, hO)
+
+// ATR(8): same running average as SimpleMoneyMetricsCommon.AverageTrueRange.
+var float atr8 = na
+float tr = na(pC) ? hH - hL : math.max(math.abs(hL - pC), math.max(hH - hL, math.abs(hH - pC)))
+int m = math.min(bar_index + 1, 8)
+atr8 := na(atr8) ? hH - hL : ((m - 1) * atr8 + tr) / m
+
+float up = (hH + hL) / 2.0 - 1.3 * atr8
+float dn = (hH + hL) / 2.0 + 1.3 * atr8
+var float trendUp = na
+var float trendDn = na
+var int trendSw = 1
+var float ema21 = na
+if na(trendUp)
+    trendUp := up
+    trendDn := dn
+    trendSw := 1
+    ema21 := hC
+else
+    float pUp = trendUp
+    float pDn = trendDn
+    trendUp := pC > pUp ? math.max(up, pUp) : up
+    trendDn := pC < pDn ? math.min(dn, pDn) : dn
+    trendSw := hC > pDn ? 1 : hC < pUp ? -1 : trendSw
+    ema21 := hC * (2.0 / 22) + (1 - 2.0 / 22) * ema21
+
+var int col = 0
+int prevCol = col
+int c0 = hC > hO ? 1 : hC < hO ? -1 : prevCol
+col := coloring == "Trend" ? (trendSw == 1 ? 1 : -1) : coloring == "ProfitWave" ? (hC > ema21 ? 1 : hC < ema21 ? -1 : prevCol) : c0
+
+// Patterns: the dot is the real close.
+float bodyTop = math.max(hO, hC)
+float bodyBot = math.min(hO, hC)
+float rng = hH - hL
+bool doji = rng > 0 and math.abs(hC - hO) <= rng * (dojiPct / 100.0)
+bool hasPrev = bar_index > 0
+bool patBuy    = hasPrev and prevCol == -1 and col == 1 and close > bodyTop
+bool patSell   = hasPrev and prevCol == 1 and col == -1 and close < bodyBot
+bool patCLong  = col == 1 and close > bodyTop and doji
+bool patCShort = col == -1 and close < bodyBot and doji
+
+// ───────────────────────── Filters ─────────────────────────
+float emaF = ntEma(close, emaLen)
+
+// NinjaTrader MACD: fast EMA - slow EMA, Avg = EMA(smooth) seeded at 0; then rescaled 0-100 over the lookback.
+float fastE = ntEma(close, macdFast)
+float slowE = ntEma(close, macdSlow)
+var float macdAvg = na
+float macdV = fastE - slowE
+macdAvg := bar_index == 0 ? 0.0 : (2.0 / (1 + macdSmth)) * macdV + (1 - 2.0 / (1 + macdSmth)) * macdAvg
+float macd100 = 50.0
+if bar_index >= 1
+    int n = math.max(2, math.min(macdLook, bar_index + 1))
+    float hi = macdAvg
+    float lo = macdAvg
+    for i = 1 to n - 1
+        hi := math.max(hi, macdAvg[i])
+        lo := math.min(lo, macdAvg[i])
+    macd100 := hi - lo <= 1e-12 ? 50.0 : (macdAvg - lo) / (hi - lo) * 100.0
+
+int tS = parseMin(tStart)
+int tE = parseMin(tEnd)
+int nowMin = hour(time_close, tz) * 60 + minute(time_close, tz)
+bool inWindow = na(tS) or na(tE) ? true : tS <= tE ? nowMin >= tS and nowMin <= tE : nowMin >= tS or nowMin <= tE
+
+passes(bool isLong) =>
+    bool ok = true
+    if emaOn and not (isLong ? close > emaF : close < emaF)
+        ok := false
+    if macdOn and not (isLong ? macd100 <= macdLow : macd100 >= macdHigh)
+        ok := false
+    if timeOn and not inWindow
+        ok := false
+    ok
+
+isConfirmation(bool isLong) =>
+    isLong ? col == 1 and close > bodyTop : col == -1 and close < bodyBot
+
+// ───────────────────────── Trading ─────────────────────────
+float tick = syminfo.mintick
+float perPoint = syminfo.pointvalue * qty
+float bbMid = ta.sma(close, bbLen)
+int trailN = trailMode == "Candles 1" ? 1 : trailMode == "Candles 2" ? 2 : trailMode == "Candles 3" ? 3 : trailMode == "Candles 4" ? 4 : 0
+float trailLow  = trailN > 0 ? ta.lowest(low, math.max(1, trailN)) : na
+float trailHigh = trailN > 0 ? ta.highest(high, math.max(1, trailN)) : na
+
+var float entryPx  = na
+var float stopPx   = na
+var float initStop = na
+var float tgtPx    = na
+var int   entryBar = -1
+var int   posDir   = 0
+var float dayStartNet = 0.0
+var bool  dayStopped  = false
+var array<int> pendType = array.new<int>()
+var array<int> pendLeft = array.new<int>()
+
+// 0. New session: daily P&L and the daily stop start again.
+if session.isfirstbar or bar_index == 0
+    dayStartNet := strategy.netprofit
+    dayStopped := false
+
+// Exits during this candle are already filled: sync the position and check the daily limits on closed trades.
+int curDir = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
+float dayPnl = strategy.netprofit - dayStartNet
+if (dayProfit > 0 and dayPnl >= dayProfit - 1e-6) or (dayLoss > 0 and dayPnl <= -dayLoss + 1e-6)
+    dayStopped := true
+posDir := curDir
+
+// 2. Trail at the candle close (only while a trade is still open).
+if posDir != 0 and trailMode != "Off"
+    bool isL = posDir == 1
+    float ns = na
+    if trailMode == "Bollinger"
+        ns := bar_index >= bbLen ? math.round_to_mintick(bbMid + (isL ? -bbBuf : bbBuf) * tick) : na
+    else if bar_index - trailN + 1 >= 0
+        ns := math.round_to_mintick((isL ? trailLow : trailHigh) + (isL ? -candleBuf : candleBuf) * tick)
+    if not na(ns)
+        if isL and ns > stopPx and ns < close
+            stopPx := ns
+        if not isL and ns < stopPx and ns > close
+            stopPx := ns
+
+sigName(int t) => t == 0 ? "BUY" : t == 1 ? "SELL" : t == 2 ? "C-L" : "C-S"
+sigLong(int t) => t == 0 or t == 2
+
+// Opens (or reverses into) a trade at this candle's close. Returns true if a trade was opened.
+openTrade(int t) =>
+    bool isL = sigLong(t)
+    bool opened = false
+    bool canOpen = not dayStopped
+    if posDir != 0 and canOpen
+        if revOn and (posDir == 1) != isL and entryBar != bar_index
+            // The reversal closes the open trade here; if that hits a daily limit, only close.
+            float rp = (close - entryPx) * posDir * perPoint
+            float after = strategy.netprofit - dayStartNet + rp
+            if (dayProfit > 0 and after >= dayProfit - 1e-6) or (dayLoss > 0 and after <= -dayLoss + 1e-6)
+                strategy.close_all(comment = "Reverse")
+                canOpen := false
+        else
+            canOpen := false
+    if canOpen
+        strategy.entry(isL ? "L" : "S", isL ? strategy.long : strategy.short, qty = qty, comment = sigName(t))
+        opened := true
+    opened
+
+bool openedNow = false
+int newDir = 0
+float newEntry = na
+
+if not dayStopped
+    // 3. Signals waiting for confirmation candles.
+    int k = 0
+    while k < array.size(pendType)
+        int pt = array.get(pendType, k)
+        if not isConfirmation(sigLong(pt))
+            array.remove(pendType, k)
+            array.remove(pendLeft, k)
+            continue
+        int left = array.get(pendLeft, k) - 1
+        if left <= 0
+            array.remove(pendType, k)
+            array.remove(pendLeft, k)
+            if not openedNow and openTrade(pt)
+                openedNow := true
+                newDir := sigLong(pt) ? 1 : -1
+                newEntry := close
+            continue
+        array.set(pendLeft, k, left)
+        k += 1
+
+    // 4. New signals at the candle close.
+    for t = 0 to 3
+        bool armed = t == 0 ? armBuy : t == 1 ? armSell : t == 2 ? armCLong : armCShort
+        bool pat = t == 0 ? patBuy : t == 1 ? patSell : t == 2 ? patCLong : patCShort
+        if armed and pat and passes(sigLong(t))
+            if confN > 0
+                if not array.includes(pendType, t)
+                    array.push(pendType, t)
+                    array.push(pendLeft, confN)
+            else if not openedNow and openTrade(t)
+                openedNow := true
+                newDir := sigLong(t) ? 1 : -1
+                newEntry := close
+else
+    array.clear(pendType)
+    array.clear(pendLeft)
+
+if openedNow
+    posDir   := newDir
+    entryPx  := newEntry
+    entryBar := bar_index
+    stopPx   := newEntry - posDir * stopT * tick
+    initStop := stopPx
+    tgtPx    := tgtT > 0 ? newEntry + posDir * tgtT * tick : na
+
+// 1. Exit orders for the next candle: stop / target, tightened by the daily limits like the NT8 chart test.
+if posDir != 0
+    bool isL = posDir == 1
+    float closedPnl = strategy.netprofit - dayStartNet
+    float effStop = stopPx
+    float effTgt = tgtPx
+    if perPoint > 0
+        if dayProfit > 0
+            float need = math.max(0, dayProfit - closedPnl)
+            float dayTp = entryPx + posDir * math.ceil(need / perPoint / tick - 1e-9) * tick
+            if na(effTgt) or (isL ? dayTp < effTgt : dayTp > effTgt)
+                effTgt := dayTp
+        if dayLoss > 0
+            float room = math.max(0, dayLoss + closedPnl)
+            float daySl = entryPx - posDir * math.ceil(room / perPoint / tick - 1e-9) * tick
+            if isL ? daySl > effStop : daySl < effStop
+                effStop := daySl
+    string lossWhy = effStop != stopPx ? "Daily loss" : stopPx != initStop ? "Trail" : "Stop"
+    string profWhy = tgtT > 0 and effTgt == tgtPx ? "Target" : "Daily profit"
+    strategy.exit(isL ? "XL" : "XS", from_entry = isL ? "L" : "S", stop = effStop, limit = effTgt,
+         comment_loss = lossWhy, comment_profit = profWhy)
+
+// ───────────────────────── Display ─────────────────────────
+color candleCol = col == 1 ? bullCol : bearCol
+plotcandle(showCandles ? hO : na, showCandles ? hH : na, showCandles ? hL : na, showCandles ? hC : na,
+     "SMM candles", color = candleCol, wickcolor = candleCol, bordercolor = candleCol)
+plot(showDot ? close : na, "Real close", color = color.white, style = plot.style_circles, linewidth = 1)
+plot(showEma ? emaF : na, "EMA filter", color = color.rgb(30, 144, 255), linewidth = 2)
+plot(macd100, "MACD 0-100", display = display.data_window)
+
+bool okL = passes(true)
+bool okS = passes(false)
+plotshape(armBuy and patBuy and okL, "BUY", shape.labelup, location.belowbar, color.rgb(0, 200, 0), text = "BUY", textcolor = color.white, size = size.small)
+plotshape(armSell and patSell and okS, "SELL", shape.labeldown, location.abovebar, color.rgb(230, 0, 0), text = "SELL", textcolor = color.white, size = size.small)
+plotshape(armCLong and patCLong and okL, "C-LONG", shape.labelup, location.belowbar, color.rgb(0, 150, 120), text = "C-LONG", textcolor = color.white, size = size.small)
+plotshape(armCShort and patCShort and okS, "C-SHORT", shape.labeldown, location.abovebar, color.rgb(170, 60, 60), text = "C-SHORT", textcolor = color.white, size = size.small)
+plotshape(showFiltered and armBuy and patBuy and not okL, "BUY filtered", shape.labelup, location.belowbar, color.new(color.rgb(0, 200, 0), 75), text = "BUY", textcolor = color.new(color.white, 50), size = size.tiny)
+plotshape(showFiltered and armSell and patSell and not okS, "SELL filtered", shape.labeldown, location.abovebar, color.new(color.rgb(230, 0, 0), 75), text = "SELL", textcolor = color.new(color.white, 50), size = size.tiny)
+plotshape(showFiltered and armCLong and patCLong and not okL, "C-LONG filtered", shape.labelup, location.belowbar, color.new(color.rgb(0, 150, 120), 75), text = "C-LONG", textcolor = color.new(color.white, 50), size = size.tiny)
+plotshape(showFiltered and armCShort and patCShort and not okS, "C-SHORT filtered", shape.labeldown, location.abovebar, color.new(color.rgb(170, 60, 60), 75), text = "C-SHORT", textcolor = color.new(color.white, 50), size = size.tiny)
+
+bgcolor(timeOn and not inWindow ? color.new(color.gray, 92) : na, title = "Outside time window")
